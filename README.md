@@ -29,10 +29,17 @@ Built in six phases, each verified with numeric checks before it lands:
 5. **Terrain + ocean** — virtual-texture paging, FFT ocean on a
    screen-space grid, wetmaps, underwater effects
 6. **Capstone** — one island scene running every system together
+7. **Metal backend** — native macOS support behind the same device interface
 
 ## Status
 
 Phase 1 (core) is in progress. Code lands here phase by phase.
+
+## Platforms
+
+Windows and Linux via Vulkan (baseline Vulkan 1.2, runtime feature
+detection with fallbacks); macOS via a native Metal backend in Phase 7.
+Shaders ship precompiled — end users need a GPU driver, not an SDK.
 
 ## Building
 
