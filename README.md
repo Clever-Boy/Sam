@@ -16,20 +16,22 @@ the code and notes say so explicitly.
 
 ## Roadmap
 
-Built in six phases, each verified with numeric checks before it lands:
+Built in seven phases, each verified with numeric checks before it lands:
 
 1. **Core** — math, `GraphicsDevice` + Vulkan backend, per-thread command
    lists, resources with deferred destroy, bindless index table, PSO cache
-2. **Scene** — ECS + job system, frustum/occlusion culling, render-queue
+2. **Metal backend** — native macOS support behind the same device
+   interface, so Sam runs on Apple Silicon early; later phases land on
+   both backends together
+3. **Scene** — ECS + job system, frustum/occlusion culling, render-queue
    sorting with 64-bit keys, instanced draws
-3. **Lighting** — Forward+ tiled light culling, visibility-buffer path,
+4. **Lighting** — Forward+ tiled light culling, visibility-buffer path,
    materials as bindless index bundles
-4. **Shadows + probes** — shadow atlas (cascades, spot, point faces),
+5. **Shadows + probes** — shadow atlas (cascades, spot, point faces),
    capsule and transparent shadows, environment probes
-5. **Terrain + ocean** — virtual-texture paging, FFT ocean on a
+6. **Terrain + ocean** — virtual-texture paging, FFT ocean on a
    screen-space grid, wetmaps, underwater effects
-6. **Capstone** — one island scene running every system together
-7. **Metal backend** — native macOS support behind the same device interface
+7. **Capstone** — one island scene running every system together
 
 ## Status
 
@@ -38,8 +40,11 @@ Phase 1 (core) is in progress. Code lands here phase by phase.
 ## Platforms
 
 Windows and Linux via Vulkan (baseline Vulkan 1.2, runtime feature
-detection with fallbacks); macOS via a native Metal backend in Phase 7.
+detection with fallbacks); macOS via a native Metal backend in Phase 2.
 Shaders ship precompiled — end users need a GPU driver, not an SDK.
+At startup Sam checks your GPU and driver, adapts to their limits and
+features automatically, and tells you plainly if a driver update is
+needed instead of crashing.
 
 ## Building
 
