@@ -35,7 +35,14 @@ Built in seven phases, each verified with numeric checks before it lands:
 
 ## Status
 
-Phase 1 (core) is in progress. Code lands here phase by phase.
+Phase 1 (core) built Dec 15, 2026: shared math, backend-agnostic
+`GraphicsDevice`, Vulkan backend (instance/device/swapchain/render pass,
+startup capability check with driver guidance, bindless table clamped to
+queried device limits, PSO cache with JIT compile at first draw,
+deferred destroy), GLFW window with three lit rotating cubes, CMake
+build with GLSL→SPIR-V shader compilation. CPU-side checks
+(`tests/cpu_checks.cpp`, 13 checks) pass; GPU run verification happens
+on the target machines. Next: Phase 2, the native Metal backend.
 
 ## Platforms
 
@@ -48,10 +55,31 @@ needed instead of crashing.
 
 ## Building
 
-C++17 with the Vulkan SDK:
+Needs CMake, a C++17 compiler, and the Vulkan SDK (which provides
+`glslangValidator` for the GLSL→SPIR-V step); GLFW is fetched
+automatically if not installed. First update your graphics driver —
+Sam needs Vulkan 1.2 with descriptor indexing and will say so plainly
+at startup if your driver is too old.
 
-```sh
-g++ -std=c++17 -O2 -Wall -Wextra <sources> -o sam
+Windows (PowerShell, from the repo root):
+
+```powershell
+cmake -B build -S .
+cmake --build build --config Release
+.\build\Release\sam.exe
 ```
 
-Exact build commands arrive with Phase 1.
+Linux:
+
+```sh
+cmake -B build -S .
+cmake --build build -j
+./build/sam
+```
+
+CPU-side checks only (no GPU or Vulkan headers needed):
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra tests/cpu_checks.cpp -o cpu_checks
+./cpu_checks
+```
