@@ -4,7 +4,13 @@ cmake_minimum_required(VERSION 3.20)
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "macOS deployment target")
 endif()
-project(Sam CXX)
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+    # OBJCXX must be enabled in project(): enable_language(OBJCXX) later
+    # leaves CMAKE_OBJCXX_COMPILE_OBJECT unset on some CMake versions.
+    project(Sam CXX OBJCXX)
+else()
+    project(Sam CXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
