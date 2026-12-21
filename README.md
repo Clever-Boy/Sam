@@ -52,9 +52,13 @@ guidance (baseline macOS 13 + argument buffers tier 2), a compute smoke
 test at startup, MSL shaders compiled to a precompiled `.metallib`.
 The same three cubes render through either backend; only the device
 type and clip-space y flip differ. CPU-side checks
-(`tests/cpu_checks.cpp`, 18 checks) pass; GPU run verification happens
-on the target machines (Windows PC for Vulkan, Apple Silicon Mac for
-Metal). Next: Phase 3, scene (ECS + jobs, culling, render queue).
+(`tests/cpu_checks.cpp`, 19 checks) pass. The Metal backend is
+verified on real hardware: on Dec 20, 2026 it built and ran on an
+Apple M6 (macOS 27.3, Apple GPU family 9+, argument buffers tier 2),
+reporting bindless capacity 65,536 (512 KB argument buffer) and a
+passing compute smoke test. Vulkan GPU verification on the Windows
+target machine is still pending. Next: Phase 3, scene (ECS + jobs,
+culling, render queue).
 
 ## Platforms
 
@@ -72,9 +76,13 @@ Windows/Linux need CMake, a C++17 compiler, and the Vulkan SDK (which
 provides `glslangValidator` for the GLSL→SPIR-V step); GLFW is fetched
 automatically if not installed. First update your graphics driver —
 Sam needs Vulkan 1.2 with descriptor indexing and will say so plainly
-at startup if your driver is too old. macOS needs CMake and Xcode
-(command-line tools are enough); shaders compile to a `.metallib` at
-build time.
+at startup if your driver is too old. macOS needs CMake and Xcode;
+shaders compile to a `.metallib` at build time. Two macOS gotchas,
+both hit on the first real M6 build: Xcode does not ship CMake
+(install it with `brew install cmake`), and current Xcode ships the
+Metal compiler as a separate downloadable component — if the build
+fails with "missing Metal Toolchain", run
+`xcodebuild -downloadComponent MetalToolchain` once, then rebuild.
 
 Windows (PowerShell, from the repo root):
 
