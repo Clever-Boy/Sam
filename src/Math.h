@@ -52,12 +52,14 @@ struct Mat4 {
         v.m[12] = -Dot(r, eye); v.m[13] = -Dot(u, eye); v.m[14] = Dot(f, eye);
         return v;
     }
-    // Vulkan perspective: z in [0,1], y axis flipped (m[5] negative).
-    static Mat4 Perspective(float fovYRad, float aspect, float zNear, float zFar) {
+    // Perspective with z in [0,1] (Vulkan and Metal both). flipY=true is
+    // Vulkan (NDC y down, m[5] negative); flipY=false is Metal (y up).
+    static Mat4 Perspective(float fovYRad, float aspect, float zNear, float zFar,
+                            bool flipY = true) {
         float t = 1.0f / std::tan(fovYRad * 0.5f);
         Mat4 p;
         p.m[0] = t / aspect;
-        p.m[5] = -t;
+        p.m[5] = flipY ? -t : t;
         p.m[10] = zFar / (zNear - zFar);
         p.m[11] = -1.0f;
         p.m[14] = (zFar * zNear) / (zNear - zFar);

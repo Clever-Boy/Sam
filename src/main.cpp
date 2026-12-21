@@ -1,21 +1,31 @@
-// Sam — main.cpp: Phase 1 lit cubes in a GLFW window.
+// Sam — main.cpp: lit cubes in a GLFW window (Phase 1 Vulkan, Phase 2 Metal).
+// The scene/renderer code is backend-agnostic: only the device type and
+// the clip-space y flip differ per platform.
 // Three rotating cubes: checker texture via bindless index, plain color
 // via the index-0 null descriptor, and a third tint — one PSO, JIT-compiled
 // at the first draw, three push-constant draws per frame.
 #include <GLFW/glfw3.h>
 #include "Cube.h"
+#if defined(__APPLE__)
+#include "MetalDevice.h"
+#else
 #include "VulkanDevice.h"
+#endif
 #include <cstdio>
 #include <memory>
 
 int main() {
     if (!glfwInit()) { std::fprintf(stderr, "GLFW init failed\n"); return 1; }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow* window = glfwCreateWindow(1280, 720, "Sam — Phase 1: lit cubes",
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "Sam — lit cubes",
                                           nullptr, nullptr);
     if (!window) { std::fprintf(stderr, "window creation failed\n"); return 1; }
 
-    auto device = std::make_unique<sam::VulkanDevice>();
+    #if defined(__APPLE__)
+    std::unique_ptr<sam::GraphicsDevice> device = std::make_unique<sam::MetalDevice>();
+#else
+    std::unique_ptr<sam::GraphicsDevice> device = std::make_unique<sam::VulkanDevice>();
+#endif
     std::string error;
     if (!device->Initialize(window, error)) {
         std::fprintf(stderr, "\n%s\n", error.c_str());
@@ -65,7 +75,8 @@ int main() {
         int w = 0, h = 0;
         glfwGetFramebufferSize(window, &w, &h);
         float aspect = h > 0 ? (float)w / (float)h : 16.0f / 9.0f;
-        sam::Mat4 proj = sam::Mat4::Perspective(1.0472f, aspect, 0.1f, 100.0f);
+        sam::Mat4 proj = sam::Mat4::Perspective(1.0472f, aspect, 0.1f, 100.0f,
+                                                device->FlipClipY());
         sam::Mat4 view = sam::Mat4::LookAt({0, 1.2f, 5.0f}, {0, 0, 0}, {0, 1, 0});
 
         sam::CommandList* cmd = device->BeginCommandList();

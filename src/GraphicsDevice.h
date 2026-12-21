@@ -85,6 +85,57 @@ inline CapabilityVerdict EvaluateCapability(const DeviceCaps& caps) {
     return v;
 }
 
+// ------------------------------------------------------- Metal capability
+// Phase 2: the macOS twin of EvaluateCapability. Sam's Metal baseline is
+// macOS 13 + argument buffers tier 2 (Metal 3 direct gpuResourceID
+// encoding; tier 2 = Apple6/Mac2 families and later, so every Apple
+// Silicon Mac qualifies). Wicked's current Metal backend targets
+// Metal 4 / macOS 26 — Sam deliberately baselines lower (named
+// simplification). Pure data in, verdict out: CPU-testable, no GPU.
+struct MetalCaps {
+    std::string deviceName = "unknown GPU";
+    uint32_t osMajor = 0, osMinor = 0;
+    uint32_t gpuFamilyApple = 0;    // highest Apple family reported (7 = M1)
+    uint32_t argumentBufferTier = 0; // 0 = none, 1, 2
+    uint64_t maxBufferLength = 0;
+};
+// Argument-buffer entries are 8-byte resource IDs. Sam caps the table at
+// 65536 entries (512 KB argument buffer) in Phase 2 — residency is
+// declared per live texture with useResources, so a Wicked-sized
+// 500000-entry table would mostly be dead weight until Phase 4 materials.
+inline constexpr uint32_t METAL_BINDLESS_CAPACITY = 65536;
+inline CapabilityVerdict EvaluateMetalCapability(const MetalCaps& caps) {
+    CapabilityVerdict v;
+    auto fail = [&](const std::string& why) {
+        v.ok = false;
+        v.message = "Sam cannot start on '" + caps.deviceName + "' (macOS " +
+                    std::to_string(caps.osMajor) + "." + std::to_string(caps.osMinor) +
+                    "): " + why +
+                    " Sam needs macOS 13 or later on an Apple Silicon Mac "
+                    "(argument buffers tier 2). Please update macOS in "
+                    "System Settings and try again. Sam never installs "
+                    "updates itself.";
+        return v;
+    };
+    if (caps.osMajor < 13)
+        return fail("macOS is below the 13 baseline.");
+    if (caps.argumentBufferTier < 2)
+        return fail("argument buffers tier 2 (bindless) is not supported.");
+    uint64_t cap = METAL_BINDLESS_CAPACITY;
+    if (caps.maxBufferLength) cap = std::min<uint64_t>(cap, caps.maxBufferLength / 8);
+    if (cap < 16)
+        return fail("bindless table would clamp to only " + std::to_string(cap) + " entries.");
+    v.ok = true;
+    v.bindlessCapacity = static_cast<uint32_t>(cap);
+    v.message = caps.deviceName + ", macOS " + std::to_string(caps.osMajor) + "." +
+                std::to_string(caps.osMinor) + ", Apple GPU family " +
+                std::to_string(caps.gpuFamilyApple) +
+                "+, argument buffers tier 2: bindless capacity " +
+                std::to_string(v.bindlessCapacity) + " (" +
+                std::to_string(v.bindlessCapacity * 8 / 1024) + " KB argument buffer).";
+    return v;
+}
+
 // ---------------------------------------------------------------- bindless
 // Lesson 4: index 0 is a permanent null descriptor (never freed, so a
 // shader indexing 0 samples a valid dummy instead of crashing). Indices
@@ -276,6 +327,9 @@ public:
     virtual void Shutdown() = 0;
     virtual const DeviceCaps& Caps() const = 0;
     virtual uint32_t BindlessCapacity() const = 0;
+    // Clip-space y direction: Vulkan NDC y points down (flip in the
+    // projection), Metal/OpenGL y points up. z is [0,1] on both.
+    virtual bool FlipClipY() const { return true; }
 
     virtual BufferHandle CreateBuffer(const BufferDesc& desc, const void* data) = 0;
     // Uploads RGBA8, registers it in the bindless table, returns its index.

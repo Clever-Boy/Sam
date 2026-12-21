@@ -8,8 +8,9 @@ by János Turánszki — its architecture (graphics-device abstraction →
 renderer/scene → Forward+ and visibility buffer → shadows → environment
 probes → terrain → ocean) is the blueprint this project follows, system by
 system. Sam is a learning project, not a fork of Wicked Engine and not
-affiliated with it; Sam runs on a real GPU through a Vulkan backend — the same API family
-Wicked Engine itself targets — so its compute systems (Forward+ light
+affiliated with it; Sam runs on a real GPU through Vulkan (Windows/Linux)
+and native Metal (macOS) backends — the same API families Wicked Engine
+itself targets — so its compute systems (Forward+ light
 culling, visibility buffer, FFT ocean) run as GPU compute, not CPU
 approximations. Where the implementation simplifies relative to Wicked,
 the code and notes say so explicitly.
@@ -40,14 +41,26 @@ Phase 1 (core) built Dec 15, 2026: shared math, backend-agnostic
 startup capability check with driver guidance, bindless table clamped to
 queried device limits, PSO cache with JIT compile at first draw,
 deferred destroy), GLFW window with three lit rotating cubes, CMake
-build with GLSL→SPIR-V shader compilation. CPU-side checks
-(`tests/cpu_checks.cpp`, 13 checks) pass; GPU run verification happens
-on the target machines. Next: Phase 2, the native Metal backend.
+build with GLSL→SPIR-V shader compilation.
+
+Phase 2 (Metal backend) built Dec 18, 2026: native `MetalDevice`
+(Objective-C++) behind the same interface — CAMetalLayer presentation,
+argument-buffer bindless (8-byte `gpuResourceID` entries, index 0 =
+dummy, residency via `useResources`), PSO JIT-at-draw through the shared
+cache, startup GPU-family/OS capability check with plain macOS-update
+guidance (baseline macOS 13 + argument buffers tier 2), a compute smoke
+test at startup, MSL shaders compiled to a precompiled `.metallib`.
+The same three cubes render through either backend; only the device
+type and clip-space y flip differ. CPU-side checks
+(`tests/cpu_checks.cpp`, 18 checks) pass; GPU run verification happens
+on the target machines (Windows PC for Vulkan, Apple Silicon Mac for
+Metal). Next: Phase 3, scene (ECS + jobs, culling, render queue).
 
 ## Platforms
 
 Windows and Linux via Vulkan (baseline Vulkan 1.2, runtime feature
-detection with fallbacks); macOS via a native Metal backend in Phase 2.
+detection with fallbacks); macOS via a native Metal backend (baseline
+macOS 13, argument buffers tier 2 — every Apple Silicon Mac).
 Shaders ship precompiled — end users need a GPU driver, not an SDK.
 At startup Sam checks your GPU and driver, adapts to their limits and
 features automatically, and tells you plainly if a driver update is
@@ -55,11 +68,13 @@ needed instead of crashing.
 
 ## Building
 
-Needs CMake, a C++17 compiler, and the Vulkan SDK (which provides
-`glslangValidator` for the GLSL→SPIR-V step); GLFW is fetched
+Windows/Linux need CMake, a C++17 compiler, and the Vulkan SDK (which
+provides `glslangValidator` for the GLSL→SPIR-V step); GLFW is fetched
 automatically if not installed. First update your graphics driver —
 Sam needs Vulkan 1.2 with descriptor indexing and will say so plainly
-at startup if your driver is too old.
+at startup if your driver is too old. macOS needs CMake and Xcode
+(command-line tools are enough); shaders compile to a `.metallib` at
+build time.
 
 Windows (PowerShell, from the repo root):
 
@@ -70,6 +85,14 @@ cmake --build build --config Release
 ```
 
 Linux:
+
+```sh
+cmake -B build -S .
+cmake --build build -j
+./build/sam
+```
+
+macOS (Apple Silicon, macOS 13+):
 
 ```sh
 cmake -B build -S .

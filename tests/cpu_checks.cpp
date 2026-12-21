@@ -1,8 +1,9 @@
-// Sam Phase 1 — CPU-side checks (the lessons' reference checks, kept as
+// Sam Phases 1-2 — CPU-side checks (the lessons' reference checks, kept as
 // tests). No GPU, no Vulkan headers:  g++ -std=c++17 -O2 -Wall -Wextra
 // tests/cpu_checks.cpp -o cpu_checks && ./cpu_checks
 #include "../src/Cube.h"
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <string>
 
@@ -92,6 +93,30 @@ int main() {
     Check(verts.size() == 24 && idx.size() == 36 && normalsUnit && idxInRange,
           "cube: 24 verts, 36 indices, unit normals, indices in range");
     Check(sizeof(PushConstants) == 80, "push constants 80 B (<= 128 B guaranteed)");
+
+
+    // --- Phase 2 Metal capability verdict (pure logic, no GPU here).
+    MetalCaps m6;
+    m6.deviceName = "Apple M6 (test)"; m6.osMajor = 27; m6.osMinor = 2;
+    m6.gpuFamilyApple = 9; m6.argumentBufferTier = 2;
+    m6.maxBufferLength = 1ull << 34;
+    CapabilityVerdict mv = EvaluateMetalCapability(m6);
+    Check(mv.ok && mv.bindlessCapacity == 65536,
+          "Metal verdict: tier 2 + macOS 27 -> bindless capacity 65536 (512 KB argument buffer)");
+    MetalCaps tier1 = m6; tier1.argumentBufferTier = 1;
+    CapabilityVerdict tv = EvaluateMetalCapability(tier1);
+    Check(!tv.ok && tv.message.find("update macOS") != std::string::npos,
+          "Metal tier 1 verdict fails with plain macOS-update guidance");
+    MetalCaps oldOs = m6; oldOs.osMajor = 12; oldOs.osMinor = 6;
+    Check(!EvaluateMetalCapability(oldOs).ok,
+          "macOS 12 verdict fails below the 13 baseline");
+
+    // --- Metal clip space: y up (no flip), z still [0,1].
+    Mat4 projMetal = Mat4::Perspective(1.0472f, 16.0f / 9.0f, 0.1f, 100.0f, false);
+    Vec3 upMetal = TransformPoint(projMetal * view, {0, 1, -5}, &w);
+    Check(upMetal.y / w > 0, "point above camera has positive NDC y (Metal y-up)");
+    Check(offsetof(PushConstants, textureIndex) == 76,
+          "push layout: textureIndex at byte 76 (MSL packed_float3 twin)");
 
     std::printf(failures ? "\n%d CHECK(S) FAILED\n" : "\nALL CHECKS PASS\n", failures);
     return failures ? 1 : 0;
