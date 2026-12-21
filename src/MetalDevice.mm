@@ -113,7 +113,9 @@ bool MetalDevice::Initialize(void* nativeWindow, std::string& error) {
     NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
     mc.osMajor = (uint32_t)os.majorVersion;
     mc.osMinor = (uint32_t)os.minorVersion;
-    mc.argumentBufferTier = (uint32_t)im.device.argumentBuffersSupport; // 0/1/2
+    // MTLArgumentBuffersTier1 = 0, Tier2 = 1 in the enum; store the
+    // human tier number (1/2) the capability verdict compares against.
+    mc.argumentBufferTier = (uint32_t)im.device.argumentBuffersSupport + 1;
     mc.maxBufferLength = im.device.maxBufferLength;
     // Highest Apple family we can name; newer silicon reports at least
     // the newest family this SDK knows, so this is a floor, not exact.
