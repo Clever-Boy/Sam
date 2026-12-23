@@ -15,8 +15,12 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Phase 3: job system threads (ECS/scene checks + the engine itself).
+find_package(Threads REQUIRED)
+
 # CPU-side checks: no GPU or Vulkan headers needed.
 add_executable(cpu_checks tests/cpu_checks.cpp)
+target_link_libraries(cpu_checks PRIVATE Threads::Threads)
 enable_testing()
 add_test(NAME cpu_checks COMMAND cpu_checks)
 
@@ -57,7 +61,7 @@ if(APPLE)
     add_dependencies(sam sam_shaders)
     set_source_files_properties(src/MetalDevice.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(sam PRIVATE glfw
+    target_link_libraries(sam PRIVATE glfw Threads::Threads
         "-framework Metal" "-framework QuartzCore" "-framework Cocoa")
     target_compile_definitions(sam PRIVATE SAM_SHADER_DIR="${SHADER_OUT}")
     target_compile_options(sam PRIVATE -Wall -Wextra)
@@ -85,7 +89,7 @@ else()
 
     add_executable(sam src/main.cpp src/VulkanDevice.cpp)
     add_dependencies(sam sam_shaders)
-    target_link_libraries(sam PRIVATE Vulkan::Vulkan glfw)
+    target_link_libraries(sam PRIVATE Vulkan::Vulkan glfw Threads::Threads)
     target_compile_definitions(sam PRIVATE SAM_SHADER_DIR="${SHADER_OUT}")
     if(MSVC)
         target_compile_options(sam PRIVATE /W4)

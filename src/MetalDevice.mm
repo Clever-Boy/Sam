@@ -32,6 +32,7 @@
 #include <GLFW/glfw3native.h>
 
 #include "MetalDevice.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -72,6 +73,7 @@ struct MetalDevice::Impl {
     bool dirtyPso = false; // Wicked: dirty_pso, resolved at Draw (predraw)
     BufferHandle boundVertex = INVALID_HANDLE;
     BufferHandle boundIndex = INVALID_HANDLE;
+    BufferHandle boundInstance = INVALID_HANDLE;
     bool frameActive = false;
 
     void WriteBindless(uint32_t index, id<MTLTexture> texture) {
@@ -220,12 +222,25 @@ void MetalDevice::Shutdown() {
 
 BufferHandle MetalDevice::CreateBuffer(const BufferDesc& desc, const void* data) {
     Impl& im = *impl_;
-    id<MTLBuffer> buffer = [im.device newBufferWithBytes:data
-                                                  length:desc.size
-                                                 options:MTLResourceStorageModeShared];
+    // Shared storage (unified memory): static and dynamic buffers are
+    // the same object on Metal; dynamic ones are rewritten per frame
+    // via UpdateBuffer, ringed BUFFERCOUNT-deep by the caller.
+    id<MTLBuffer> buffer = data
+        ? [im.device newBufferWithBytes:data
+                                 length:desc.size
+                                options:MTLResourceStorageModeShared]
+        : [im.device newBufferWithLength:desc.size
+                                 options:MTLResourceStorageModeShared];
     if (im.buffers.empty()) im.buffers.push_back(nil); // handle 0 = invalid
     im.buffers.push_back(buffer);
     return (BufferHandle)im.buffers.size() - 1;
+}
+
+void MetalDevice::UpdateBuffer(BufferHandle buffer, const void* data, uint64_t size) {
+    Impl& im = *impl_;
+    if (buffer == INVALID_HANDLE || buffer >= im.buffers.size()) return;
+    id<MTLBuffer> buf = im.buffers[buffer];
+    std::memcpy(buf.contents, data, (size_t)std::min<uint64_t>(size, buf.length));
 }
 
 TextureHandle MetalDevice::CreateTextureRGBA8(uint32_t w, uint32_t h,
@@ -313,11 +328,16 @@ void MetalDevice::BindIndexBuffer(CommandList* cmd, BufferHandle buffer) {
     impl_->boundIndex = buffer;
     cmd->commands.push_back({CommandType::BindIndexBuffer, buffer, 0});
 }
+void MetalDevice::BindInstanceBuffer(CommandList* cmd, BufferHandle buffer) {
+    impl_->boundInstance = buffer;
+    cmd->commands.push_back({CommandType::BindInstanceBuffer, buffer, 0});
+}
 
-void MetalDevice::DrawIndexed(CommandList* cmd, uint32_t indexCount,
-                              const PushConstants& push) {
+void MetalDevice::DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
+                                       uint32_t instanceCount, uint32_t firstIndex,
+                                       uint32_t firstInstance) {
     Impl& im = *impl_;
-    cmd->commands.push_back({CommandType::DrawIndexed, indexCount, 0});
+    cmd->commands.push_back({CommandType::DrawIndexedInstanced, indexCount, instanceCount});
     if (!im.frameActive || im.pendingPipeline == INVALID_HANDLE) return;
     const PipelineStateDesc& desc = im.pipelineDescs[im.pendingPipeline];
 
@@ -330,8 +350,17 @@ void MetalDevice::DrawIndexed(CommandList* cmd, uint32_t indexCount,
                 pd.fragmentFunction = [im.library newFunctionWithName:@"cubeFragment"];
                 pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
                 pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-                // Fixed vertex layout (Phase 1 simplification, both backends):
-                // pos/normal/color float3 + uv float2, stride 44.
+                if (desc.blend) { // transparent queue: alpha over
+                    pd.colorAttachments[0].blendingEnabled = YES;
+                    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+                    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                }
+                // Fixed vertex layout (both backends): buffer 0 per-vertex
+                // pos/normal/color float3 + uv float2, stride 44; buffer 1
+                // per-instance InstanceData (Phase 3): mvp columns float4
+                // x4, color+alpha float4, texture index float, stride 96.
                 MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
                 vd.attributes[0].format = MTLVertexFormatFloat3;
                 vd.attributes[0].offset = 0;
@@ -343,6 +372,20 @@ void MetalDevice::DrawIndexed(CommandList* cmd, uint32_t indexCount,
                 vd.attributes[3].offset = 36;
                 for (int i = 0; i < 4; ++i) vd.attributes[i].bufferIndex = 0;
                 vd.layouts[0].stride = sizeof(Vertex);
+                for (int i = 0; i < 4; ++i) {
+                    vd.attributes[4 + i].format = MTLVertexFormatFloat4;
+                    vd.attributes[4 + i].offset = i * 16;
+                    vd.attributes[4 + i].bufferIndex = 1;
+                }
+                vd.attributes[8].format = MTLVertexFormatFloat4;
+                vd.attributes[8].offset = 64;
+                vd.attributes[8].bufferIndex = 1;
+                vd.attributes[9].format = MTLVertexFormatFloat;
+                vd.attributes[9].offset = 80;
+                vd.attributes[9].bufferIndex = 1;
+                vd.layouts[1].stride = sizeof(InstanceData);
+                vd.layouts[1].stepFunction = MTLVertexStepFunctionPerInstance;
+                vd.layouts[1].stepRate = 1;
                 pd.vertexDescriptor = vd;
                 NSError* err = nil;
                 id<MTLRenderPipelineState> pso =
@@ -370,8 +413,7 @@ void MetalDevice::DrawIndexed(CommandList* cmd, uint32_t indexCount,
     }
 
     [im.encoder setVertexBuffer:im.buffers[im.boundVertex] offset:0 atIndex:0];
-    [im.encoder setVertexBytes:&push length:sizeof(push) atIndex:1];
-    [im.encoder setFragmentBytes:&push length:sizeof(push) atIndex:0];
+    [im.encoder setVertexBuffer:im.buffers[im.boundInstance] offset:0 atIndex:1];
     [im.encoder setFragmentBuffer:im.argumentBuffer offset:0 atIndex:1];
     // Residency: Metal must be told which textures the argument buffer
     // references indirectly, or validation/GPU faults follow.
@@ -379,11 +421,16 @@ void MetalDevice::DrawIndexed(CommandList* cmd, uint32_t indexCount,
                        count:im.liveTextures.size()
                        usage:MTLResourceUsageRead
                       stages:MTLRenderStageFragment];
+    // One draw per InstancedBatch subset; baseInstance is the batch's
+    // dataOffset (Wicked: ObjectPushConstants.instance_offset).
     [im.encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                             indexCount:indexCount
                              indexType:MTLIndexTypeUInt32
                            indexBuffer:im.buffers[im.boundIndex]
-                     indexBufferOffset:0];
+                     indexBufferOffset:firstIndex * sizeof(uint32_t)
+                         instanceCount:instanceCount
+                            baseVertex:0
+                          baseInstance:firstInstance];
 }
 
 void MetalDevice::SubmitCommandLists(const std::vector<CommandList*>&) {

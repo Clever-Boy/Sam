@@ -1,7 +1,9 @@
-// Sam Phases 1-2 — CPU-side checks (the lessons' reference checks, kept as
+// Sam Phases 1-3 — CPU-side checks (the lessons' reference checks, kept as
 // tests). No GPU, no Vulkan headers:  g++ -std=c++17 -O2 -Wall -Wextra
-// tests/cpu_checks.cpp -o cpu_checks && ./cpu_checks
+// tests/cpu_checks.cpp -o cpu_checks -pthread && ./cpu_checks
 #include "../src/Cube.h"
+#include "../src/Scene.h"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -92,7 +94,7 @@ int main() {
     for (uint32_t i : idx) idxInRange &= i < 24;
     Check(verts.size() == 24 && idx.size() == 36 && normalsUnit && idxInRange,
           "cube: 24 verts, 36 indices, unit normals, indices in range");
-    Check(sizeof(PushConstants) == 80, "push constants 80 B (<= 128 B guaranteed)");
+    Check(sizeof(InstanceData) == 96, "instance data 96 B (mvp + color/alpha + bindless index)");
 
 
     // --- Phase 2 Metal capability verdict (pure logic, no GPU here).
@@ -115,8 +117,159 @@ int main() {
     Mat4 projMetal = Mat4::Perspective(1.0472f, 16.0f / 9.0f, 0.1f, 100.0f, false);
     Vec3 upMetal = TransformPoint(projMetal * view, {0, 1, -5}, &w);
     Check(upMetal.y / w > 0, "point above camera has positive NDC y (Metal y-up)");
-    Check(offsetof(PushConstants, textureIndex) == 76,
-          "push layout: textureIndex at byte 76 (MSL packed_float3 twin)");
+    Check(offsetof(InstanceData, textureIndex) == 80,
+          "instance layout: textureIndex at byte 80 (attribute location 9)");
+
+
+    // --- Phase 3: ECS (Lesson 6). Swap-with-last Remove keeps lookup true.
+    {
+        ecs::ComponentManager<int> mgr;
+        ecs::Entity e1 = ecs::CreateEntity(), e2 = ecs::CreateEntity(),
+                    e3 = ecs::CreateEntity();
+        mgr.Create(e1) = 10; mgr.Create(e2) = 20; mgr.Create(e3) = 30;
+        mgr.Remove(e1); // e3's component swaps into slot 0
+        Check(mgr.GetCount() == 2 && *mgr.GetComponent(e3) == 30 &&
+                  *mgr.GetComponent(e2) == 20 && mgr.GetComponent(e1) == nullptr,
+              "ECS Remove: swap-with-last, lookup re-pointed, dense arrays");
+        Check(e1 != ecs::INVALID_ENTITY && e2 > e1 && e3 > e2,
+              "ECS CreateEntity: atomic counter from INVALID_ENTITY+1");
+    }
+
+    // --- Phase 3: job system (Lesson 6). Dispatch + shared memory + Wait.
+    {
+        std::vector<int> squares(1000, 0);
+        jobsystem::context ctx;
+        jobsystem::Dispatch(ctx, 1000, small_subtask_groupsize,
+                            [&](jobsystem::JobArgs args) {
+                                squares[args.jobIndex] = (int)args.jobIndex * (int)args.jobIndex;
+                            });
+        jobsystem::Wait(ctx);
+        long long sum = 0;
+        for (int v : squares) sum += v;
+        Check(sum == 332833500LL && !jobsystem::IsBusy(ctx),
+              "jobs Dispatch/Wait: 1000 jobs in 256-groups, sum of squares exact");
+        // Shared memory: each group counts its own jobs in sharedmemory.
+        std::atomic<int> groupTotal{0};
+        jobsystem::context ctx2;
+        jobsystem::Dispatch(ctx2, 200, CULL_GROUP_SIZE,
+                            [&](jobsystem::JobArgs args) {
+                                uint32_t& count = *(uint32_t*)args.sharedmemory;
+                                if (args.isFirstJobInGroup) count = 0;
+                                ++count;
+                                if (args.isLastJobInGroup) groupTotal += (int)count;
+                            },
+                            sizeof(uint32_t));
+        jobsystem::Wait(ctx2);
+        Check(groupTotal == 200, "jobs sharedmemory: per-group counts sum to 200");
+    }
+
+    // --- Phase 3: frustum (Lesson 7). Camera at origin looking -Z.
+    {
+        Frustum frustum;
+        frustum.Create(Mat4::Perspective(1.0472f, 16.0f / 9.0f, 0.1f, 100.0f));
+        AABB inside{{-0.5f, -0.5f, -5.5f}, {0.5f, 0.5f, -4.5f}};
+        AABB behind{{-0.5f, -0.5f, 4.5f}, {0.5f, 0.5f, 5.5f}};
+        AABB straddle{{4.5f, -0.5f, -5.5f}, {5.5f, 0.5f, -4.5f}};
+        AABB farBox{{-0.5f, -0.5f, -150.5f}, {0.5f, 0.5f, -149.5f}};
+        Check(frustum.CheckBox(inside) == Frustum::BOX_FRUSTUM_INSIDE &&
+                  frustum.CheckBox(behind) == Frustum::BOX_FRUSTUM_OUTSIDE &&
+                  frustum.CheckBox(straddle) == Frustum::BOX_FRUSTUM_INTERSECTS &&
+                  frustum.CheckBox(farBox) == Frustum::BOX_FRUSTUM_OUTSIDE,
+              "frustum CheckBox: inside/outside/straddle/far three-state");
+        Check(frustum.CheckBoxFast(inside) && !frustum.CheckBoxFast(behind) &&
+                  frustum.CheckBoxFast(straddle) && !frustum.CheckBoxFast(farBox),
+              "frustum CheckBoxFast (p-vertex) agrees on the same boxes");
+    }
+
+    // --- Phase 3: occlusion history (Lesson 7). 32 invisible frames drain
+    // ~0u to 0; one visible query refills the newest bit.
+    {
+        OcclusionResult occ;
+        for (int i = 0; i < 31; ++i) UpdateOcclusionResult(occ, false);
+        bool notYet = !occ.IsOccluded();
+        UpdateOcclusionResult(occ, false); // 32nd invisible frame
+        bool drained = occ.IsOccluded();
+        UpdateOcclusionResult(occ, true);
+        Check(notYet && drained && !occ.IsOccluded(),
+              "occlusion history: occluded only after 32 invisible frames, refills in 1");
+    }
+
+    // --- Phase 3: sort keys + half float + pointer pack (Lesson 8).
+    {
+        Check(FloatToHalf(123.456f) == 0x57b7 &&
+                  Near(HalfToFloat(0x57b7), 123.4375f, 1e-3f),
+              "half float: 123.456 -> 0x57b7 -> 123.438 (RenderBatch distance)");
+        ShaderMeshInstancePointer poi;
+        poi.Create(0x123456, 3, 1.0f);
+        Check(poi.GetInstanceIndex() == 0x123456 && (poi.data >> 24) == 0xF3,
+              "ShaderMeshInstancePointer: 24-bit index + 4-bit camera + 4-bit dither");
+        Check(sizeof(RenderBatch) == 16 && sizeof(ObjectPushConstants) == 16,
+              "RenderBatch and ObjectPushConstants are 16 B (Wicked sizes)");
+    }
+
+    // --- Phase 3: demo scene end to end (576 objects, fixed camera).
+    // Same numbers main.cpp prints at this pose: culling + queues +
+    // batching verified, parallel cull set == serial cull set.
+    {
+        Scene scene;
+        BuildDemoScene(scene, 1.0f);
+        jobsystem::context ctx;
+        scene.RunTransformUpdateSystem(ctx);
+        Vec3 eye{0, 14, 30};
+        Mat4 viewProj = Mat4::Perspective(1.0472f, 16.0f / 9.0f, 0.1f, 200.0f) *
+                        Mat4::LookAt(eye, {0, 0, 0}, {0, 1, 0});
+        Visibility vis;
+        vis.frustum.Create(viewProj);
+        UpdateVisibility(scene, vis);
+        std::vector<uint32_t> parallel = vis.visibleObjects;
+        std::sort(parallel.begin(), parallel.end());
+        std::vector<uint32_t> serial = UpdateVisibilitySerial(scene, vis.frustum);
+        Check(scene.objects.GetCount() == 576 && parallel.size() == 506 &&
+                  parallel == serial,
+              "scene cull: 576 objects -> 506 visible, parallel set == serial set");
+
+        RenderQueue opaqueQueue, transparentQueue;
+        QueueFillStats fill =
+            FillRenderQueues(scene, vis, eye, opaqueQueue, transparentQueue);
+        Check(opaqueQueue.size() == 460 && transparentQueue.size() == 46 &&
+                  fill.occludedSkipped == 0,
+              "queue fill: 460 opaque + 46 transparent, 0 occluded-skipped");
+        bool opaqueSorted = std::is_sorted(opaqueQueue.batches.begin(),
+                                           opaqueQueue.batches.end());
+        bool transparentBackToFront = true;
+        for (size_t i = 1; i < transparentQueue.batches.size(); ++i)
+            transparentBackToFront &= transparentQueue.batches[i - 1].GetDistance() >=
+                                      transparentQueue.batches[i].GetDistance();
+        Check(opaqueSorted && transparentBackToFront,
+              "sort keys: opaque ascending (mesh-grouped), transparent back-to-front");
+
+        BatchResult opaqueBatches = BuildInstancedBatches(scene, opaqueQueue, 0);
+        BatchResult transparentBatches = BuildInstancedBatches(
+            scene, transparentQueue, (uint32_t)opaqueBatches.instances.size());
+        Check(opaqueBatches.batches.size() == 2 && opaqueBatches.drawCalls == 2 &&
+                  opaqueBatches.instances.size() == 460,
+              "opaque batching: 460 instances -> 2 batches -> 2 draws (cube 307 + pyramid 153)");
+        Check(transparentBatches.batches.size() == 23 &&
+                  transparentBatches.drawCalls == 23 &&
+                  transparentBatches.instances.size() == 46,
+              "transparent batching: 46 instances -> 23 batches (depth order limits merging)");
+        Check(opaqueBatches.batches[0].instanceCount == 307 &&
+                  opaqueBatches.batches[1].dataOffset == 307 &&
+                  transparentBatches.batches[0].dataOffset == 460,
+              "batch dataOffsets: contiguous instance ranges (firstInstance)");
+        // Pointer array resolves back to objects of the batch's mesh.
+        bool pointersOk = true;
+        for (const InstancedBatch& batch : opaqueBatches.batches)
+            for (uint32_t i = 0; i < batch.instanceCount; ++i) {
+                uint32_t objectIndex =
+                    opaqueBatches.instances[batch.dataOffset + i].GetInstanceIndex();
+                pointersOk &= scene.objects[objectIndex].meshIndex == batch.meshIndex;
+            }
+        Check(pointersOk, "instance pointers resolve to the flushed batch's mesh");
+        Check(ComputeSortBits(scene.meshes[0], scene.materials, 0) == 65,
+              "sort_bits: opaque cube = shadertype bit0 | blendmode bit0 = 65");
+    }
+    jobsystem::ShutDown();
 
     std::printf(failures ? "\n%d CHECK(S) FAILED\n" : "\nALL CHECKS PASS\n", failures);
     return failures ? 1 : 0;

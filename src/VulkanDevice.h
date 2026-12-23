@@ -39,6 +39,7 @@ public:
         return bindless_ ? bindless_->Capacity() : 0;
     }
     BufferHandle CreateBuffer(const BufferDesc& desc, const void* data) override;
+    void UpdateBuffer(BufferHandle buffer, const void* data, uint64_t size) override;
     TextureHandle CreateTextureRGBA8(uint32_t w, uint32_t h, const uint8_t* pixels) override;
     PipelineHandle CreatePipeline(const PipelineStateDesc& desc) override;
     bool BeginFrame() override;
@@ -46,14 +47,16 @@ public:
     void BindPipeline(CommandList* cmd, PipelineHandle pipeline) override;
     void BindVertexBuffer(CommandList* cmd, BufferHandle buffer) override;
     void BindIndexBuffer(CommandList* cmd, BufferHandle buffer) override;
-    void DrawIndexed(CommandList* cmd, uint32_t indexCount,
-                     const PushConstants& push) override;
+    void BindInstanceBuffer(CommandList* cmd, BufferHandle buffer) override;
+    void DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
+                              uint32_t instanceCount, uint32_t firstIndex,
+                              uint32_t firstInstance) override;
     void SubmitCommandLists(const std::vector<CommandList*>& lists) override;
     void EndFrame() override;
     uint64_t FrameCount() const override { return frameCount_; }
 
 private:
-    struct GpuBuffer { VkBuffer buffer = nullptr; VkDeviceMemory memory = nullptr; };
+    struct GpuBuffer { VkBuffer buffer = nullptr; VkDeviceMemory memory = nullptr; void* mapped = nullptr; uint64_t size = 0; };
     struct GpuTexture { VkImage image = nullptr; VkDeviceMemory memory = nullptr; VkImageView view = nullptr; };
 
     bool CreateSwapchain(std::string& error);

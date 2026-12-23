@@ -57,8 +57,31 @@ verified on real hardware: on Dec 20, 2026 it built and ran on an
 Apple M6 (macOS 27.3, Apple GPU family 9+, argument buffers tier 2),
 reporting bindless capacity 65,536 (512 KB argument buffer) and a
 passing compute smoke test. Vulkan GPU verification on the Windows
-target machine is still pending. Next: Phase 3, scene (ECS + jobs,
-culling, render queue).
+target machine is still pending.
+
+Phase 3 (scene) built Dec 22, 2026: ECS (`ComponentManager<T>` flat
+arrays, atomic `CreateEntity`) + job system (`Dispatch`/`Wait`,
+per-group shared memory) extracted from Lesson 6; frustum culling
+(p-vertex `CheckBoxFast`, parallel stream compaction with one atomic
+per 63-object group into `visibleObjects`) and the 32-frame
+`OcclusionResult` history + draw skip from Lesson 7 (the GPU occlusion
+query pass itself is deferred until the device gains a query-heap API;
+history starts visible, so nothing is wrongly culled); render queue
+with 64-bit sort keys (`sort_bits` > mesh > lod > half-float distance
+for opaque, distance on top back-to-front for transparent) and
+instanced batches from Lesson 8. The demo scene is 576 ECS objects
+(cubes + pyramids, every 11th transparent) under a slow-orbit camera;
+at the checked pose 506 are visible and draw as 460 opaque instances
+in 2 batches + 46 transparent in 23 batches = 25 draw calls instead of
+506. Per-instance data (96-byte `InstanceData`: MVP, color/alpha,
+bindless texture index) rides instanced vertex attributes from a
+double-buffered dynamic instance buffer on both backends — Wicked
+indirects through `ShaderMeshInstancePointer` into a 256-byte
+`ShaderMeshInstance` array instead; Sam builds the same pointer array
+on the CPU and gathers in pointer order (named simplification).
+CPU-side checks: 37 pass. Next: Phase 4, lighting (Forward+ tiled
+light culling, visibility-buffer toggle, materials as bindless index
+bundles).
 
 ## Platforms
 
@@ -111,6 +134,6 @@ cmake --build build -j
 CPU-side checks only (no GPU or Vulkan headers needed):
 
 ```sh
-g++ -std=c++17 -O2 -Wall -Wextra tests/cpu_checks.cpp -o cpu_checks
+g++ -std=c++17 -O2 -Wall -Wextra tests/cpu_checks.cpp -o cpu_checks -pthread
 ./cpu_checks
 ```

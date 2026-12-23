@@ -69,6 +69,7 @@ VulkanDevice::GpuBuffer VulkanDevice::CreateRawBuffer(uint64_t size, uint32_t us
     return out;
 }
 void VulkanDevice::DestroyRawBuffer(GpuBuffer& b) {
+    if (b.mapped) vkUnmapMemory(device_, b.memory); // dynamic buffers
     if (b.buffer) vkDestroyBuffer(device_, b.buffer, nullptr);
     if (b.memory) vkFreeMemory(device_, b.memory, nullptr);
     b = {};
@@ -169,6 +170,7 @@ bool VulkanDevice::Initialize(void* nativeWindow, std::string& error) {
                                   f12.descriptorBindingPartiallyBound &&
                                   f12.descriptorBindingVariableDescriptorCount;
         caps.updateAfterBind = f12.descriptorBindingSampledImageUpdateAfterBind;
+        caps.nonUniformSampledImages = f12.shaderSampledImageArrayNonUniformIndexing;
         caps.maxDescriptorSetSampledImages = props.limits.maxDescriptorSetSampledImages;
         caps.maxPerStageSampledImages = props.limits.maxPerStageDescriptorSampledImages;
         caps.maxPerSetDescriptors = props.limits.maxDescriptorSetSampledImages +
@@ -201,6 +203,11 @@ bool VulkanDevice::Initialize(void* nativeWindow, std::string& error) {
     enable12.descriptorBindingVariableDescriptorCount = VK_TRUE;
     enable12.descriptorBindingSampledImageUpdateAfterBind =
         caps_.updateAfterBind ? VK_TRUE : VK_FALSE;
+    // Phase 3: per-instance bindless texture index (varying) needs
+    // non-uniform sampled-image indexing; UHD 620-class reports support
+    // it for sampled images (not for uniform buffers/storage images).
+    enable12.shaderSampledImageArrayNonUniformIndexing =
+        caps_.nonUniformSampledImages ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceFeatures2 enable2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     enable2.pNext = &enable12;
     const char* deviceExts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
@@ -278,12 +285,12 @@ bool VulkanDevice::Initialize(void* nativeWindow, std::string& error) {
         VK_SAMPLER_ADDRESS_MODE_REPEAT;
     vkCreateSampler(device_, &samplerInfo, nullptr, &sampler_);
 
-    VkPushConstantRange pushRange{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                  0, (uint32_t)sizeof(PushConstants)};
     VkPipelineLayoutCreateInfo pipeLayoutInfo{
         VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pipeLayoutInfo.setLayoutCount = 1; pipeLayoutInfo.pSetLayouts = &setLayout_;
-    pipeLayoutInfo.pushConstantRangeCount = 1; pipeLayoutInfo.pPushConstantRanges = &pushRange;
+    // Phase 3: no push constants - per-instance data rides instanced
+    // vertex attributes (Wicked uses ObjectPushConstants + pointer
+    // indirection; Sam's simplification is named in Scene.h).
     vkCreatePipelineLayout(device_, &pipeLayoutInfo, nullptr, &pipelineLayout_);
 
     if (!CreateRenderPass(error)) return false;
@@ -450,6 +457,19 @@ void VulkanDevice::DestroySwapchain() {
 
 // ---------------------------------------------------------------- resources
 BufferHandle VulkanDevice::CreateBuffer(const BufferDesc& desc, const void* data) {
+    if (desc.dynamic) {
+        // Host-visible + coherent, persistently mapped: the per-frame
+        // instance buffer ring (caller rings BUFFERCOUNT copies).
+        GpuBuffer gpu = CreateRawBuffer(
+            desc.size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        vkMapMemory(device_, gpu.memory, 0, desc.size, 0, &gpu.mapped);
+        if (data) std::memcpy(gpu.mapped, data, (size_t)desc.size);
+        gpu.size = desc.size;
+        BufferHandle handle = nextBuffer_++;
+        buffers_[handle] = gpu;
+        return handle;
+    }
     GpuBuffer staging = CreateRawBuffer(
         desc.size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -471,6 +491,12 @@ BufferHandle VulkanDevice::CreateBuffer(const BufferDesc& desc, const void* data
     BufferHandle handle = nextBuffer_++;
     buffers_[handle] = gpu;
     return handle;
+}
+
+void VulkanDevice::UpdateBuffer(BufferHandle buffer, const void* data, uint64_t size) {
+    auto it = buffers_.find(buffer);
+    if (it == buffers_.end() || !it->second.mapped) return;
+    std::memcpy(it->second.mapped, data, (size_t)std::min(size, it->second.size));
 }
 
 TextureHandle VulkanDevice::CreateTextureRGBA8(uint32_t w, uint32_t h,
@@ -574,19 +600,30 @@ VkPipeline VulkanDevice::CompilePipeline(const PipelineStateDesc& desc) {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = frag;
     stages[1].pName = "main";
 
-    VkVertexInputBindingDescription binding{0, (uint32_t)sizeof(Vertex),
-                                            VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attrs[4] = {
+    // Binding 0: per-vertex. Binding 1: per-instance InstanceData
+    // (Phase 3): mvp as 4 vec4 columns (locations 4-7), color+alpha
+    // (8), bindless texture index (9).
+    VkVertexInputBindingDescription bindings[2] = {
+        {0, (uint32_t)sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX},
+        {1, (uint32_t)sizeof(InstanceData), VK_VERTEX_INPUT_RATE_INSTANCE},
+    };
+    VkVertexInputAttributeDescription attrs[10] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
         {2, 0, VK_FORMAT_R32G32B32_SFLOAT, 24},
         {3, 0, VK_FORMAT_R32G32_SFLOAT, 36},
+        {4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+        {5, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
+        {6, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 32},
+        {7, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 48},
+        {8, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 64},
+        {9, 1, VK_FORMAT_R32_SFLOAT, 80},
     };
     VkPipelineVertexInputStateCreateInfo vertexInput{
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vertexInput.vertexBindingDescriptionCount = 1;
-    vertexInput.pVertexBindingDescriptions = &binding;
-    vertexInput.vertexAttributeDescriptionCount = 4;
+    vertexInput.vertexBindingDescriptionCount = 2;
+    vertexInput.pVertexBindingDescriptions = bindings;
+    vertexInput.vertexAttributeDescriptionCount = 10;
     vertexInput.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo assembly{
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -615,6 +652,15 @@ VkPipeline VulkanDevice::CompilePipeline(const PipelineStateDesc& desc) {
     VkPipelineColorBlendAttachmentState blendAttachment{};
     blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    if (desc.blend) { // transparent queue: standard alpha over
+        blendAttachment.blendEnable = VK_TRUE;
+        blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+        blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
     VkPipelineColorBlendStateCreateInfo blend{
         VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blend.attachmentCount = 1; blend.pAttachments = &blendAttachment;
@@ -698,20 +744,26 @@ void VulkanDevice::BindIndexBuffer(CommandList* cmd, BufferHandle buffer) {
     vkCmdBindIndexBuffer(commandBuffers_[slot_], buffers_[buffer].buffer, 0,
                          VK_INDEX_TYPE_UINT32);
 }
-void VulkanDevice::DrawIndexed(CommandList* cmd, uint32_t indexCount,
-                               const PushConstants& push) {
-    cmd->commands.push_back({CommandType::DrawIndexed, indexCount, 0});
-    if (dirtyPso_) { // predraw: pso_validate — JIT compile on cache miss
+void VulkanDevice::BindInstanceBuffer(CommandList* cmd, BufferHandle buffer) {
+    cmd->commands.push_back({CommandType::BindInstanceBuffer, buffer, 0});
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(commandBuffers_[slot_], 1, 1, &buffers_[buffer].buffer, &offset);
+}
+void VulkanDevice::DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
+                                        uint32_t instanceCount, uint32_t firstIndex,
+                                        uint32_t firstInstance) {
+    cmd->commands.push_back({CommandType::DrawIndexedInstanced, indexCount, instanceCount});
+    if (dirtyPso_) { // predraw: pso_validate - JIT compile on cache miss
         const PipelineStateDesc& desc = pipelineDescs_[pendingPipeline_];
         VkPipeline pipeline = pipelineCache_.GetOrCompile(
             desc, renderpassHash_, [&] { return CompilePipeline(desc); });
         vkCmdBindPipeline(commandBuffers_[slot_], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         dirtyPso_ = false;
     }
-    vkCmdPushConstants(commandBuffers_[slot_], pipelineLayout_,
-                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0, (uint32_t)sizeof(PushConstants), &push);
-    vkCmdDrawIndexed(commandBuffers_[slot_], indexCount, 1, 0, 0, 0);
+    // One draw per InstancedBatch subset; firstInstance is the batch's
+    // dataOffset (Wicked: ObjectPushConstants.instance_offset).
+    vkCmdDrawIndexed(commandBuffers_[slot_], indexCount, instanceCount,
+                     firstIndex, 0, firstInstance);
 }
 void VulkanDevice::SubmitCommandLists(const std::vector<CommandList*>& lists) {
     // Phase 1: recording already went into the frame's primary buffer;

@@ -18,6 +18,12 @@ inline float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline Vec3 Cross(Vec3 a, Vec3 b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
+struct Vec4 {
+    float x = 0, y = 0, z = 0, w = 0;
+    Vec4 operator+(Vec4 o) const { return {x + o.x, y + o.y, z + o.z, w + o.w}; }
+    Vec4 operator-(Vec4 o) const { return {x - o.x, y - o.y, z - o.z, w - o.w}; }
+    Vec4 operator*(float s) const { return {x * s, y * s, z * s, w * s}; }
+};
 inline float Length(Vec3 a) { return std::sqrt(Dot(a, a)); }
 inline Vec3 Normalize(Vec3 a) { float l = Length(a); return l > 0 ? a * (1.0f / l) : a; }
 
@@ -38,6 +44,14 @@ struct Mat4 {
         Mat4 r = Identity();
         float c = std::cos(rad), s = std::sin(rad);
         r.m[5] = c; r.m[9] = s; r.m[6] = -s; r.m[10] = c; return r;
+    }
+    static Mat4 Scale(Vec3 s) {
+        Mat4 r = Identity(); r.m[0] = s.x; r.m[5] = s.y; r.m[10] = s.z; return r;
+    }
+    static Mat4 RotationZ(float rad) {
+        Mat4 r = Identity();
+        float c = std::cos(rad), s = std::sin(rad);
+        r.m[0] = c; r.m[4] = -s; r.m[1] = s; r.m[5] = c; return r;
     }
     // Right-handed view matrix (camera looks down -Z), like Wicked's LH
     // setup mirrored: Sam keeps RH world, Vulkan NDC handled in projection.

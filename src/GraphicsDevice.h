@@ -38,6 +38,7 @@ struct DeviceCaps {
     uint32_t apiMajor = 0, apiMinor = 0;
     bool descriptorIndexing = false;      // runtime arrays + partially bound
     bool updateAfterBind = false;
+    bool nonUniformSampledImages = false; // per-instance bindless index
     uint32_t maxDescriptorSetSampledImages = 0;
     uint32_t maxPerStageSampledImages = 0;
     uint32_t maxPerSetDescriptors = 0;
@@ -215,6 +216,7 @@ struct PipelineStateDesc {
     CullMode cullMode = CullMode::Back;
     bool depthTest = true;
     bool depthWrite = true;
+    bool blend = false; // Phase 3: alpha blend (transparent queue)
     PrimitiveTopology topology = PrimitiveTopology::TriangleList;
     uint64_t Hash() const { // FNV-1a over the desc
         uint64_t h = 1469598103934665603ull;
@@ -224,7 +226,7 @@ struct PipelineStateDesc {
         };
         mix(vertexShader.data(), vertexShader.size());
         mix(fragmentShader.data(), fragmentShader.size());
-        mix(&cullMode, 1); mix(&depthTest, 1); mix(&depthWrite, 1); mix(&topology, 1);
+        mix(&cullMode, 1); mix(&depthTest, 1); mix(&depthWrite, 1); mix(&blend, 1); mix(&topology, 1);
         return h;
     }
 };
@@ -275,7 +277,7 @@ private:
 // records its own list; only submit is serialized, in a deterministic
 // order chosen by the caller. The backend records real VkCommandBuffers;
 // this recorded-command mirror is what the CPU checks verify.
-enum class CommandType : uint8_t { BindPipeline, BindVertexBuffer, BindIndexBuffer, DrawIndexed };
+enum class CommandType : uint8_t { BindPipeline, BindVertexBuffer, BindIndexBuffer, BindInstanceBuffer, DrawIndexed, DrawIndexedInstanced };
 struct RecordedCommand {
     CommandType type;
     uint32_t a = 0, b = 0; // pipeline/buffer id, index count, ...
@@ -301,6 +303,9 @@ inline constexpr uint32_t INVALID_HANDLE = 0;
 struct BufferDesc {
     uint64_t size = 0;
     bool indexBuffer = false;
+    // Phase 3: host-visible, rewritable every frame (instance buffer
+    // ring). Static buffers go through staging to device-local memory.
+    bool dynamic = false;
 };
 struct Vertex { // Phase 1 fixed layout (see PipelineStateDesc note)
     float pos[3];
@@ -308,11 +313,25 @@ struct Vertex { // Phase 1 fixed layout (see PipelineStateDesc note)
     float color[3];
     float uv[2];
 };
-struct PushConstants { // 80 bytes: inside the guaranteed 128-byte limit
+// Phase 3 per-instance record, read as instanced vertex attributes
+// (locations 4-9). Wicked's ShaderMeshInstance is 256 bytes in a
+// bindless buffer reached via ShaderMeshInstancePointer indirection;
+// Sam gathers these 96-byte records in pointer order instead (named
+// simplification, Scene.h). textureIndex is a bindless index carried
+// per instance — the fragment shader receives it as a varying, so no
+// non-uniform indexing of the bindless array is needed... except the
+// varying differs per instance, which IS non-uniform across the draw.
+// UHD 620-class hardware lacks non-uniform indexing for storage images
+// / uniform buffers, but sampled images support it with
+// shaderSampledImageArrayNonUniformIndexing (Vulkan 1.2 core feature,
+// enabled in VulkanDevice). Metal argument buffers index freely.
+struct InstanceData {
     Mat4 mvp;
-    float color[3];
-    float textureIndex; // bindless index, uniform per draw (no non-uniform indexing needed)
+    float color[4];      // rgb + alpha (transparent queue)
+    float textureIndex;  // bindless index
+    float pad[3];
 };
+static_assert(sizeof(InstanceData) == 96);
 
 // ------------------------------------------------------------- device iface
 // One interface, one backend file per API — the decision that lets the
@@ -332,6 +351,9 @@ public:
     virtual bool FlipClipY() const { return true; }
 
     virtual BufferHandle CreateBuffer(const BufferDesc& desc, const void* data) = 0;
+    // Rewrite a dynamic buffer (host-visible). Caller rings BUFFERCOUNT
+    // copies so the GPU never reads a buffer being written.
+    virtual void UpdateBuffer(BufferHandle buffer, const void* data, uint64_t size) = 0;
     // Uploads RGBA8, registers it in the bindless table, returns its index.
     virtual TextureHandle CreateTextureRGBA8(uint32_t w, uint32_t h, const uint8_t* pixels) = 0;
     // Deferred: nothing compiles until the first draw (JIT-at-draw).
@@ -342,8 +364,12 @@ public:
     virtual void BindPipeline(CommandList* cmd, PipelineHandle pipeline) = 0;
     virtual void BindVertexBuffer(CommandList* cmd, BufferHandle buffer) = 0;
     virtual void BindIndexBuffer(CommandList* cmd, BufferHandle buffer) = 0;
-    virtual void DrawIndexed(CommandList* cmd, uint32_t indexCount,
-                             const PushConstants& push) = 0;
+    virtual void BindInstanceBuffer(CommandList* cmd, BufferHandle buffer) = 0;
+    // One DrawIndexedInstanced per InstancedBatch subset (Lesson 8):
+    // firstInstance = the batch's dataOffset into the instance buffer.
+    virtual void DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
+                                      uint32_t instanceCount, uint32_t firstIndex,
+                                      uint32_t firstInstance) = 0;
     virtual void SubmitCommandLists(const std::vector<CommandList*>& lists) = 0;
     virtual void EndFrame() = 0; // submit + present
     virtual uint64_t FrameCount() const = 0; // FRAMECOUNT
