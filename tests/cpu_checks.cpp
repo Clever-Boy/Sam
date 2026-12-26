@@ -1,7 +1,8 @@
-// Sam Phases 1-3 — CPU-side checks (the lessons' reference checks, kept as
+// Sam Phases 1-4a — CPU-side checks (the lessons' reference checks, kept as
 // tests). No GPU, no Vulkan headers:  g++ -std=c++17 -O2 -Wall -Wextra
 // tests/cpu_checks.cpp -o cpu_checks -pthread && ./cpu_checks
 #include "../src/Cube.h"
+#include "../src/Lighting.h"
 #include "../src/Scene.h"
 #include <algorithm>
 #include <cmath>
@@ -94,7 +95,7 @@ int main() {
     for (uint32_t i : idx) idxInRange &= i < 24;
     Check(verts.size() == 24 && idx.size() == 36 && normalsUnit && idxInRange,
           "cube: 24 verts, 36 indices, unit normals, indices in range");
-    Check(sizeof(InstanceData) == 96, "instance data 96 B (mvp + color/alpha + bindless index)");
+    Check(sizeof(InstanceData) == 96, "instance data 96 B (model + center/radius + material index)");
 
 
     // --- Phase 2 Metal capability verdict (pure logic, no GPU here).
@@ -117,8 +118,8 @@ int main() {
     Mat4 projMetal = Mat4::Perspective(1.0472f, 16.0f / 9.0f, 0.1f, 100.0f, false);
     Vec3 upMetal = TransformPoint(projMetal * view, {0, 1, -5}, &w);
     Check(upMetal.y / w > 0, "point above camera has positive NDC y (Metal y-up)");
-    Check(offsetof(InstanceData, textureIndex) == 80,
-          "instance layout: textureIndex at byte 80 (attribute location 9)");
+    Check(offsetof(InstanceData, materialIndex) == 80,
+          "instance layout: materialIndex at byte 80 (attribute location 9)");
 
 
     // --- Phase 3: ECS (Lesson 6). Swap-with-last Remove keeps lookup true.
@@ -212,7 +213,7 @@ int main() {
     // batching verified, parallel cull set == serial cull set.
     {
         Scene scene;
-        BuildDemoScene(scene, 1.0f);
+        BuildDemoScene(scene, 1);
         jobsystem::context ctx;
         scene.RunTransformUpdateSystem(ctx);
         Vec3 eye{0, 14, 30};
@@ -268,6 +269,166 @@ int main() {
         Check(pointersOk, "instance pointers resolve to the flushed batch's mesh");
         Check(ComputeSortBits(scene.meshes[0], scene.materials, 0) == 65,
               "sort_bits: opaque cube = shadertype bit0 | blendmode bit0 = 65");
+    }
+
+    // --- Phase 4a: Forward+ tiled light culling (Lesson 9). Camera at
+    // origin looking -Z, 1280x720 -> 40x23 tiles, entityTiles =
+    // 40*23*8*2 = 14720 uints = 58,880 B (Wicked formula shape).
+    {
+        FrameParams params{};
+        params.view = Mat4::Identity();
+        params.cameraPosition[3] = 0.1f;   // near
+        params.sunDirection[3] = 200.0f;   // far
+        params.tileParams[0] = (float)TileCount(1280);
+        params.tileParams[1] = (float)TileCount(720);
+        params.tileParams[2] = 1280.0f;
+        params.tileParams[3] = 720.0f;
+        params.cullParams[0] = std::tan(1.0472f * 0.5f);
+        params.cullParams[1] = 16.0f / 9.0f;
+        Check(TileCount(1280) == 40 && TileCount(720) == 23 &&
+                  EntityTilesSize(40, 23) == 14720,
+              "tiles: 1280x720 -> 40x23, entityTiles 14720 uints (58,880 B)");
+
+        auto makeLight = [](Vec3 pos, float range) {
+            ShaderLight light{};
+            light.positionRange[0] = pos.x;
+            light.positionRange[1] = pos.y;
+            light.positionRange[2] = pos.z;
+            light.positionRange[3] = range;
+            light.colorIntensity[0] = light.colorIntensity[1] =
+                light.colorIntensity[2] = 1.0f;
+            light.colorIntensity[3] = 10.0f;
+            light.directionCos[3] = -2.0f; // point
+            return light;
+        };
+        std::vector<ShaderLight> lights;
+        lights.push_back(makeLight({0, 0, -10}, 3.0f));   // 0: center, small
+        lights.push_back(makeLight({0, 0, 10}, 3.0f));    // 1: behind camera
+        lights.push_back(makeLight({0, 0, -10}, 100.0f)); // 2: covers all
+        for (int i = 3; i < 40; ++i) // fill past one bucket (bit packing)
+            lights.push_back(makeLight({-20.0f + i, 5.0f, -30.0f}, 6.0f));
+        auto tiles = CullLightsCPU(params, lights);
+        auto has = [&](uint32_t tx, uint32_t ty, uint32_t light) {
+            uint32_t flat = ty * 40 + tx;
+            return (tiles[flat * 8 + light / 32] >> (light % 32)) & 1u;
+        };
+        bool behindAbsent = true, hugeEverywhere = true;
+        for (uint32_t ty = 0; ty < 23; ++ty)
+            for (uint32_t tx = 0; tx < 40; ++tx) {
+                behindAbsent &= !has(tx, ty, 1);
+                hugeEverywhere &= has(tx, ty, 2);
+            }
+        Check(has(20, 11, 0) && !has(0, 0, 0) && !has(39, 22, 0),
+              "tile cull: center light in center tile only, not corners");
+        Check(behindAbsent && hugeEverywhere,
+              "tile cull: behind-camera light absent everywhere, range-100 light in all 920 tiles");
+        // Transparent block mirrors opaque block (Sam simplification).
+        bool blocksMatch = true;
+        for (size_t i = 0; i < tiles.size() / 2; ++i)
+            blocksMatch &= tiles[i] == tiles[i + tiles.size() / 2];
+        Check(blocksMatch, "entityTiles: transparent block == opaque block");
+
+        // No false negatives: sample points on each light sphere; any
+        // sample projecting into a tile must have that light binned.
+        bool noFalseNegatives = true;
+        for (uint32_t li = 0; li < lights.size(); ++li) {
+            Vec3 c{lights[li].positionRange[0], lights[li].positionRange[1],
+                   lights[li].positionRange[2]};
+            float r = lights[li].positionRange[3];
+            for (int s = 0; s < 512; ++s) {
+                float theta = s * 2.39996f; // golden-angle spiral
+                float y = 1.0f - 2.0f * (s + 0.5f) / 512.0f;
+                float ring = std::sqrt(std::max(0.0f, 1.0f - y * y));
+                Vec3 p{c.x + r * ring * std::cos(theta), c.y + r * y,
+                       c.z + r * ring * std::sin(theta)};
+                if (p.z > -0.1f) continue; // behind near plane
+                float ndcX = (p.x / -p.z) / (params.cullParams[0] * params.cullParams[1]);
+                float ndcY = (p.y / -p.z) / params.cullParams[0];
+                if (std::fabs(ndcX) > 1 || std::fabs(ndcY) > 1) continue;
+                uint32_t tx = (uint32_t)((ndcX * 0.5f + 0.5f) * 1280.0f) / 32;
+                uint32_t ty = (uint32_t)((0.5f - ndcY * 0.5f) * 720.0f) / 32;
+                if (tx < 40 && ty < 23 && !has(tx, ty, li))
+                    noFalseNegatives = false;
+            }
+        }
+        Check(noFalseNegatives,
+              "tile cull: no false negatives over 512 sphere samples/light");
+
+        // Tiled shading == naive shading at a point whose tile bucket
+        // contains every light reaching it (center tile, origin-ish).
+        Vec3 pos{0, 0, -12}, normal{0, 0, 1}, viewDir{0, 0, 1}; // 2 units from light 0
+        Vec3 naive = ShadePointLights(pos, normal, viewDir, 0.5f, lights, nullptr);
+        uint32_t centerFlat = 11 * 40 + 20;
+        Vec3 tiled = ShadePointLights(pos, normal, viewDir, 0.5f, lights,
+                                      &tiles[centerFlat * 8]);
+        Check(Near(naive.x, tiled.x, 1e-5f) && Near(naive.y, tiled.y, 1e-5f) &&
+                  naive.x > 0,
+              "TiledLighting == naive all-lights shading at the center tile");
+        // Attenuation: Wicked window/d^2 — 0 at range, positive inside.
+        Check(AttenuationPointLight(9.0f, 9.0f) == 0.0f &&
+                  AttenuationPointLight(1.0f, 9.0f) > 0.9f,
+              "attenuation_pointlight: window hits 0 at range, ~1/d^2 inside");
+    }
+
+    // --- Phase 4a: demo lights + material bundles over the real scene.
+    {
+        Scene scene;
+        BuildDemoScene(scene, 1);
+        auto materials = BuildShaderMaterials(scene);
+        bool bundlesOk = materials.size() == 9 &&
+                         materials[0].indices[0] == 1 &&  // checker albedo
+                         materials[1].indices[0] == 0 &&  // null descriptor
+                         materials[8].baseColor[3] == 0.45f;
+        bool objectMaterialsOk = true;
+        for (size_t i = 0; i < scene.objects.GetCount(); ++i) {
+            const ObjectComponent& o = scene.objects[i];
+            objectMaterialsOk &= o.materialIndex < materials.size() &&
+                                 (o.transparent == (o.materialIndex == 8));
+        }
+        Check(bundlesOk && objectMaterialsOk,
+              "materials: 9 bindless bundles (checker/null/transparent), objects reference them");
+        auto lights = BuildDemoLights();
+        Check(lights.size() == 128 && lights.size() <= SHADER_ENTITY_COUNT &&
+                  sizeof(ShaderLight) == 48 && sizeof(ShaderMaterial) == 48 &&
+                  sizeof(FrameParams) == 208,
+              "demo lights: 128 point lights (<= 256 entities), GPU struct sizes 48/48/208");
+        // Tile stats at the demo pose: culling must actually cut work.
+        FrameParams params{};
+        Vec3 eye{0, 14, 30};
+        params.view = Mat4::LookAt(eye, {0, 0, 0}, {0, 1, 0});
+        params.cameraPosition[3] = 0.1f;
+        params.sunDirection[3] = 200.0f;
+        params.tileParams[0] = 40; params.tileParams[1] = 23;
+        params.tileParams[2] = 1280; params.tileParams[3] = 720;
+        params.cullParams[0] = std::tan(1.0472f * 0.5f);
+        params.cullParams[1] = 16.0f / 9.0f;
+        auto tiles = CullLightsCPU(params, lights);
+        TileStats stats = ComputeTileStats(tiles, 40, 23);
+        std::printf("      demo pose tiles: avg %.1f lights/tile, max %u, "
+                    "total %u vs naive %u tile-lights\n",
+                    stats.avgPerTile, stats.maxPerTile, stats.totalEntries,
+                    40u * 23u * 128u);
+        Check(stats.avgPerTile > 0 && stats.avgPerTile < 64 &&
+                  stats.maxPerTile <= 128,
+              "demo pose: avg lights/tile well under naive 128 (culling cuts work)");
+    }
+
+    // --- Phase 4a: visibility-buffer reference core (Lesson 10; GPU
+    // passes are Phase 4b). Pack/unpack + 8x8 analyze classification.
+    {
+        uint32_t id = PackPrimitiveID(12345, 67);
+        Check(UnpackInstanceIndex(id) == 12345 && UnpackTriangleIndex(id) == 67,
+              "PrimitiveID pack: 25-bit instance + 7-bit triangle (Wicked shape)");
+        std::vector<uint32_t> ids(16 * 16, PRIMITIVE_ID_SKY);
+        for (uint32_t y = 0; y < 8; ++y)       // top-left tile: uniform
+            for (uint32_t x = 0; x < 8; ++x) ids[y * 16 + x] = PackPrimitiveID(3, 1);
+        for (uint32_t y = 0; y < 8; ++y)       // top-right tile: divergent
+            for (uint32_t x = 8; x < 16; ++x)
+                ids[y * 16 + x] = PackPrimitiveID(x < 12 ? 3 : 4, 1);
+        auto analyze = AnalyzeVisibilityTiles(ids, 16, 16);
+        Check(analyze.tileCount == 4 && analyze.uniformTiles == 1 &&
+                  analyze.divergentTiles == 1 && analyze.skyTiles == 2,
+              "visibility analyze: 1 uniform + 1 divergent + 2 sky of 4 tiles");
     }
     jobsystem::ShutDown();
 

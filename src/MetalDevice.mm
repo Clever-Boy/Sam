@@ -64,6 +64,22 @@ struct MetalDevice::Impl {
     id<CAMetalDrawable> drawable = nil;
     id<MTLCommandBuffer> commandBuffer = nil;
     id<MTLRenderCommandEncoder> encoder = nil;
+    // Phase 4: render encoder opens lazily at first draw, after the
+    // light-culling compute encoder has run on the same command buffer.
+    MTLRenderPassDescriptor* passDesc = nil;
+    uint32_t frameW = 0, frameH = 0;
+    id<MTLComputePipelineState> lightCullingPso = nil;
+    FrameBuffers frameBuffers; // bound storage buffers for this frame
+
+    void EnsureRenderEncoder() {
+        if (encoder) return;
+        encoder = [commandBuffer renderCommandEncoderWithDescriptor:passDesc];
+        [encoder setViewport:(MTLViewport){0, 0, (double)frameW, (double)frameH,
+                                           0.0, 1.0}];
+        // Metal NDC y is up and the cube faces are CCW from outside, so
+        // front = counter-clockwise (Vulkan needed CLOCKWISE).
+        [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
+    }
     id<MTLTexture> depthTexture = nil;
     uint32_t depthW = 0, depthH = 0;
     uint64_t renderpassHash = 0;
@@ -301,11 +317,13 @@ bool MetalDevice::BeginFrame() {
     pass.depthAttachment.clearDepth = 1.0;
 
     im.commandBuffer = [im.queue commandBuffer];
-    im.encoder = [im.commandBuffer renderCommandEncoderWithDescriptor:pass];
-    [im.encoder setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0.0, 1.0}];
-    // Metal NDC y is up and the cube faces are CCW from outside, so
-    // front = counter-clockwise (Vulkan needed CLOCKWISE for its y-flip).
-    [im.encoder setFrontFacingWinding:MTLWindingCounterClockwise];
+    // Phase 4: render encoder deferred to first draw so the Forward+
+    // compute encoder can run first on this command buffer (encoders
+    // on one MTLCommandBuffer execute in creation order — the barrier
+    // between compute writes and fragment reads is implicit).
+    im.passDesc = pass;
+    im.frameW = w; im.frameH = h;
+    im.encoder = nil;
     im.frameActive = true;
     return true;
 }
@@ -333,12 +351,43 @@ void MetalDevice::BindInstanceBuffer(CommandList* cmd, BufferHandle buffer) {
     cmd->commands.push_back({CommandType::BindInstanceBuffer, buffer, 0});
 }
 
+void MetalDevice::DispatchTiledLightCulling(CommandList* cmd,
+                                            const FrameBuffers& buffers) {
+    Impl& im = *impl_;
+    cmd->commands.push_back(
+        {CommandType::DispatchCompute, buffers.tileCountX, buffers.tileCountY});
+    im.frameBuffers = buffers; // bound again at draw time (vertex/fragment)
+    if (!im.frameActive || im.encoder) return; // must precede draws
+    if (!im.lightCullingPso) { // lazy compile, like the graphics PSO cache
+        NSError* err = nil;
+        id<MTLFunction> fn = [im.library newFunctionWithName:@"lightCulling"];
+        im.lightCullingPso =
+            [im.device newComputePipelineStateWithFunction:fn error:&err];
+        if (!im.lightCullingPso)
+            std::fprintf(stderr, "[Sam] lightCulling PSO failed: %s\n",
+                         err.localizedDescription.UTF8String);
+        else
+            std::printf("[Sam] light-culling compute pipeline compiled\n");
+    }
+    if (!im.lightCullingPso) return;
+    id<MTLComputeCommandEncoder> enc = [im.commandBuffer computeCommandEncoder];
+    [enc setComputePipelineState:im.lightCullingPso];
+    [enc setBuffer:im.buffers[buffers.frameParams] offset:0 atIndex:0];
+    [enc setBuffer:im.buffers[buffers.lights] offset:0 atIndex:1];
+    [enc setBuffer:im.buffers[buffers.entityTiles] offset:0 atIndex:2];
+    // One threadgroup per 32x32 tile, 8x8 threads (Wicked THREADSIZE).
+    [enc dispatchThreadgroups:MTLSizeMake(buffers.tileCountX, buffers.tileCountY, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc endEncoding];
+}
+
 void MetalDevice::DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
                                        uint32_t instanceCount, uint32_t firstIndex,
                                        uint32_t firstInstance) {
     Impl& im = *impl_;
     cmd->commands.push_back({CommandType::DrawIndexedInstanced, indexCount, instanceCount});
     if (!im.frameActive || im.pendingPipeline == INVALID_HANDLE) return;
+    im.EnsureRenderEncoder(); // Phase 4: after compute, before first draw
     const PipelineStateDesc& desc = im.pipelineDescs[im.pendingPipeline];
 
     if (im.dirtyPso) { // predraw: JIT-compile on first use (Lesson 5)
@@ -359,8 +408,8 @@ void MetalDevice::DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
                 }
                 // Fixed vertex layout (both backends): buffer 0 per-vertex
                 // pos/normal/color float3 + uv float2, stride 44; buffer 1
-                // per-instance InstanceData (Phase 3): mvp columns float4
-                // x4, color+alpha float4, texture index float, stride 96.
+                // per-instance InstanceData (Phase 4): model columns float4
+                // x4, center+radius float4, material index float, stride 96.
                 MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
                 vd.attributes[0].format = MTLVertexFormatFloat3;
                 vd.attributes[0].offset = 0;
@@ -414,6 +463,19 @@ void MetalDevice::DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
 
     [im.encoder setVertexBuffer:im.buffers[im.boundVertex] offset:0 atIndex:0];
     [im.encoder setVertexBuffer:im.buffers[im.boundInstance] offset:0 atIndex:1];
+    // Phase 4 Forward+ storage buffers (see cube.metal buffer indices).
+    if (im.frameBuffers.frameParams != INVALID_HANDLE) {
+        [im.encoder setVertexBuffer:im.buffers[im.frameBuffers.frameParams]
+                             offset:0 atIndex:2];
+        [im.encoder setFragmentBuffer:im.buffers[im.frameBuffers.frameParams]
+                               offset:0 atIndex:2];
+        [im.encoder setFragmentBuffer:im.buffers[im.frameBuffers.lights]
+                               offset:0 atIndex:3];
+        [im.encoder setFragmentBuffer:im.buffers[im.frameBuffers.materials]
+                               offset:0 atIndex:4];
+        [im.encoder setFragmentBuffer:im.buffers[im.frameBuffers.entityTiles]
+                               offset:0 atIndex:5];
+    }
     [im.encoder setFragmentBuffer:im.argumentBuffer offset:0 atIndex:1];
     // Residency: Metal must be told which textures the argument buffer
     // references indirectly, or validation/GPU faults follow.
@@ -442,6 +504,7 @@ void MetalDevice::SubmitCommandLists(const std::vector<CommandList*>&) {
 void MetalDevice::EndFrame() {
     Impl& im = *impl_;
     if (!im.frameActive) return;
+    im.EnsureRenderEncoder(); // a frame with no draws still clears+presents
     [im.encoder endEncoding];
     dispatch_semaphore_t sem = im.frameSemaphore;
     [im.commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {

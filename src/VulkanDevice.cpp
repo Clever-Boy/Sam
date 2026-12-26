@@ -95,11 +95,16 @@ void VulkanDevice::EndOneTime(VkCommandBuffer cmd) {
 }
 void VulkanDevice::WriteBindlessDescriptor(uint32_t index, VkImageView view) {
     VkDescriptorImageInfo imageInfo{sampler_, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = descriptorSet_; write.dstBinding = 0; write.dstArrayElement = index;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.descriptorCount = 1; write.pImageInfo = &imageInfo;
-    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    // Phase 4: descriptor sets ring per frame slot; the bindless table
+    // (binding 0) is identical in every set.
+    for (uint32_t s = 0; s < BUFFERCOUNT; ++s) {
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = descriptorSets_[s]; write.dstBinding = 4; // bindless last
+        write.dstArrayElement = index;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.descriptorCount = 1; write.pImageInfo = &imageInfo;
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    }
 }
 
 // --------------------------------------------------------------- initialize
@@ -246,33 +251,65 @@ bool VulkanDevice::Initialize(void* nativeWindow, std::string& error) {
     VkDescriptorBindingFlags bindingFlags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
         (caps_.updateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
-    VkDescriptorSetLayoutBinding binding{};
-    binding.binding = 0; binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    binding.descriptorCount = capacity; binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    // Bindings 0-3 (Phase 4): storage buffers frameParams / lights /
+    // materials / entityTiles. Binding 4: bindless sampled images —
+    // LAST, because Vulkan requires the variable-descriptor-count
+    // binding to be the highest-numbered binding in the layout.
+    // Storage-buffer indexing is by fixed binding (no non-uniform
+    // indexing needed — the UHD 620 limitation Sam avoids).
+    VkDescriptorSetLayoutBinding bindings[5]{};
+    const VkShaderStageFlags storageStages[4] = {
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            VK_SHADER_STAGE_COMPUTE_BIT, // 0 frameParams
+        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, // 1 lights
+        VK_SHADER_STAGE_FRAGMENT_BIT,                               // 2 materials
+        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, // 3 entityTiles
+    };
+    for (uint32_t i = 0; i < 4; ++i) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = storageStages[i];
+    }
+    bindings[4].binding = 4;
+    bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[4].descriptorCount = capacity;
+    bindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorBindingFlags bindingFlagsArr[5] = {0, 0, 0, 0, bindingFlags};
     VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    flagsInfo.bindingCount = 1; flagsInfo.pBindingFlags = &bindingFlags;
+    flagsInfo.bindingCount = 5; flagsInfo.pBindingFlags = bindingFlagsArr;
     VkDescriptorSetLayoutCreateInfo layoutInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layoutInfo.pNext = &flagsInfo;
     layoutInfo.flags = caps_.updateAfterBind
         ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0;
-    layoutInfo.bindingCount = 1; layoutInfo.pBindings = &binding;
+    layoutInfo.bindingCount = 5; layoutInfo.pBindings = bindings;
     vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr, &setLayout_);
 
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, capacity};
+    VkDescriptorPoolSize poolSizes[2] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, capacity * BUFFERCOUNT},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * BUFFERCOUNT},
+    };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.flags = caps_.updateAfterBind
         ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0;
-    poolInfo.maxSets = 1; poolInfo.poolSizeCount = 1; poolInfo.pPoolSizes = &poolSize;
+    poolInfo.maxSets = BUFFERCOUNT; poolInfo.poolSizeCount = 2;
+    poolInfo.pPoolSizes = poolSizes;
     vkCreateDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_);
+    uint32_t capacities[BUFFERCOUNT];
+    VkDescriptorSetLayout layouts[BUFFERCOUNT];
+    for (uint32_t s = 0; s < BUFFERCOUNT; ++s) {
+        capacities[s] = capacity;
+        layouts[s] = setLayout_;
+    }
     VkDescriptorSetVariableDescriptorCountAllocateInfo varInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO};
-    varInfo.descriptorSetCount = 1; varInfo.pDescriptorCounts = &capacity;
+    varInfo.descriptorSetCount = BUFFERCOUNT; varInfo.pDescriptorCounts = capacities;
     VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     setInfo.pNext = &varInfo; setInfo.descriptorPool = descriptorPool_;
-    setInfo.descriptorSetCount = 1; setInfo.pSetLayouts = &setLayout_;
-    if (!Ok(vkAllocateDescriptorSets(device_, &setInfo, &descriptorSet_),
+    setInfo.descriptorSetCount = BUFFERCOUNT; setInfo.pSetLayouts = layouts;
+    if (!Ok(vkAllocateDescriptorSets(device_, &setInfo, descriptorSets_),
             "vkAllocateDescriptorSets (bindless)")) {
         error = "Sam could not allocate its bindless table (" +
                 std::to_string(capacity) + " entries) on '" + caps_.deviceName +
@@ -461,7 +498,9 @@ BufferHandle VulkanDevice::CreateBuffer(const BufferDesc& desc, const void* data
         // Host-visible + coherent, persistently mapped: the per-frame
         // instance buffer ring (caller rings BUFFERCOUNT copies).
         GpuBuffer gpu = CreateRawBuffer(
-            desc.size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            desc.size,
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                (desc.storage ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0),
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         vkMapMemory(device_, gpu.memory, 0, desc.size, 0, &gpu.mapped);
         if (data) std::memcpy(gpu.mapped, data, (size_t)desc.size);
@@ -481,7 +520,8 @@ BufferHandle VulkanDevice::CreateBuffer(const BufferDesc& desc, const void* data
         desc.size,
         VK_BUFFER_USAGE_TRANSFER_DST_BIT |
             (desc.indexBuffer ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-                              : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),
+                              : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) |
+            (desc.storage ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0),
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     VkCommandBuffer cmd = BeginOneTime();
     VkBufferCopy copy{0, 0, desc.size};
@@ -601,8 +641,8 @@ VkPipeline VulkanDevice::CompilePipeline(const PipelineStateDesc& desc) {
     stages[1].pName = "main";
 
     // Binding 0: per-vertex. Binding 1: per-instance InstanceData
-    // (Phase 3): mvp as 4 vec4 columns (locations 4-7), color+alpha
-    // (8), bindless texture index (9).
+    // (Phase 4): model as 4 vec4 columns (locations 4-7), world
+    // center+radius (8), material index (9).
     VkVertexInputBindingDescription bindings[2] = {
         {0, (uint32_t)sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX},
         {1, (uint32_t)sizeof(InstanceData), VK_VERTEX_INPUT_RATE_INSTANCE},
@@ -708,6 +748,17 @@ bool VulkanDevice::BeginFrame() {
     vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     vkBeginCommandBuffer(cmd, &begin);
+    // Phase 4: the render pass does NOT begin here — the Forward+
+    // light-culling compute dispatch must record first (compute cannot
+    // run inside a render pass). EnsureRenderPass() begins it at the
+    // first draw.
+    renderPassActive_ = false;
+    frameActive_ = true;
+    return true;
+}
+void VulkanDevice::EnsureRenderPass() {
+    if (renderPassActive_) return;
+    VkCommandBuffer cmd = commandBuffers_[slot_];
     VkClearValue clears[2]{};
     clears[0].color = {{0.08f, 0.10f, 0.16f, 1.0f}};
     clears[1].depthStencil = {1.0f, 0};
@@ -721,9 +772,70 @@ bool VulkanDevice::BeginFrame() {
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                            0, 1, &descriptorSet_, 0, nullptr);
-    frameActive_ = true;
-    return true;
+                            0, 1, &descriptorSets_[slot_], 0, nullptr);
+    renderPassActive_ = true;
+}
+void VulkanDevice::DispatchTiledLightCulling(CommandList* cmd,
+                                             const FrameBuffers& buffers) {
+    cmd->commands.push_back({CommandType::DispatchCompute, buffers.tileCountX,
+                             buffers.tileCountY});
+    if (!frameActive_ || renderPassActive_) return; // must precede draws
+    // Rewrite this slot's storage-buffer descriptors (the slot fence was
+    // waited in BeginFrame, so the set is not in use).
+    const BufferHandle handles[4] = {buffers.frameParams, buffers.lights,
+                                     buffers.materials, buffers.entityTiles};
+    VkDescriptorBufferInfo bufferInfos[4]{};
+    VkWriteDescriptorSet writes[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        bufferInfos[i].buffer = buffers_[handles[i]].buffer;
+        bufferInfos[i].offset = 0;
+        bufferInfos[i].range = VK_WHOLE_SIZE;
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = descriptorSets_[slot_];
+        writes[i].dstBinding = i; // 0 frameParams, 1 lights, 2 materials, 3 tiles
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].descriptorCount = 1;
+        writes[i].pBufferInfo = &bufferInfos[i];
+    }
+    vkUpdateDescriptorSets(device_, 4, writes, 0, nullptr);
+
+    if (!computePipeline_) { // lazy compile, like the graphics PSO cache
+        std::vector<char> code = LoadSpv("lightculling.comp");
+        VkShaderModuleCreateInfo moduleInfo{
+            VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        moduleInfo.codeSize = code.size();
+        moduleInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
+        VkShaderModule module = nullptr;
+        Ok(vkCreateShaderModule(device_, &moduleInfo, nullptr, &module),
+           "vkCreateShaderModule (lightculling)");
+        VkComputePipelineCreateInfo info{
+            VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        info.stage.module = module;
+        info.stage.pName = "main";
+        info.layout = pipelineLayout_;
+        Ok(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr,
+                                    &computePipeline_),
+           "vkCreateComputePipelines (lightculling)");
+        vkDestroyShaderModule(device_, module, nullptr);
+        std::fprintf(stderr, "[Sam] light-culling compute pipeline compiled\n");
+    }
+    VkCommandBuffer vkCmd = commandBuffers_[slot_];
+    vkCmdBindPipeline(vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, computePipeline_);
+    vkCmdBindDescriptorSets(vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_,
+                            0, 1, &descriptorSets_[slot_], 0, nullptr);
+    // One workgroup per 32x32 tile (Wicked ComputeTiledLightCulling
+    // dispatch shape: (tileCount.x, tileCount.y, camera_count=1)).
+    vkCmdDispatch(vkCmd, buffers.tileCountX, buffers.tileCountY, 1);
+    // entityTiles writes must be visible to the fragment shader.
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(vkCmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 CommandList* VulkanDevice::BeginCommandList() {
     currentList_.commands.clear();
@@ -753,6 +865,7 @@ void VulkanDevice::DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
                                         uint32_t instanceCount, uint32_t firstIndex,
                                         uint32_t firstInstance) {
     cmd->commands.push_back({CommandType::DrawIndexedInstanced, indexCount, instanceCount});
+    EnsureRenderPass(); // Phase 4: after compute, before first draw
     if (dirtyPso_) { // predraw: pso_validate - JIT compile on cache miss
         const PipelineStateDesc& desc = pipelineDescs_[pendingPipeline_];
         VkPipeline pipeline = pipelineCache_.GetOrCompile(
@@ -775,7 +888,9 @@ void VulkanDevice::SubmitCommandLists(const std::vector<CommandList*>& lists) {
 void VulkanDevice::EndFrame() {
     if (!frameActive_) return;
     VkCommandBuffer cmd = commandBuffers_[slot_];
+    EnsureRenderPass(); // a frame with no draws still clears + presents
     vkCmdEndRenderPass(cmd);
+    renderPassActive_ = false;
     vkEndCommandBuffer(cmd);
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -811,6 +926,7 @@ void VulkanDevice::Shutdown() {
         if (tex.memory) vkFreeMemory(device_, tex.memory, nullptr);
     }
     textures_.clear();
+    if (computePipeline_) vkDestroyPipeline(device_, computePipeline_, nullptr);
     for (VkPipeline p : compiledPipelines_) vkDestroyPipeline(device_, p, nullptr);
     compiledPipelines_.clear();
     DestroySwapchain();

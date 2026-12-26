@@ -1,0 +1,88 @@
+#version 450
+// Sam Phase 4 Forward+ light culling compute (Wicked
+// shaders/lightCullingCS.hlsl shape): one workgroup per 32x32 tile
+// (TILED_CULLING_BLOCKSIZE), 8x8 threads (THREADSIZE), each thread
+// tests entities strided by 64 up to SHADER_ENTITY_COUNT=256 and
+// atomicOr's survivors into 8 uint32 buckets (opaque block +
+// transparent block). Sam simplifications vs Wicked: lights only (no
+// probes/decals/forces merged in), no 2.5D depth mask (no depth
+// prepass yet), opaque/transparent blocks identical. The plane math
+// mirrors Lighting.h LightIntersectsTile exactly — keep in sync.
+// Compile: glslangValidator -V lightculling.comp -o lightculling.comp.spv
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer FrameParamsBuffer {
+    mat4 viewProjection;
+    mat4 view;
+    vec4 cameraPosition; // xyz eye, w near
+    vec4 sunDirection;   // xyz to sun, w far
+    vec4 sunColor;
+    vec4 tileParams;     // tileCountX, tileCountY, screenW, screenH
+    vec4 cullParams;     // tan(fovY/2), aspect, lightCount, debugMode
+} frame;
+struct ShaderLight {
+    vec4 positionRange;
+    vec4 colorIntensity;
+    vec4 directionCos;
+};
+layout(std430, set = 0, binding = 1) readonly buffer LightsBuffer {
+    ShaderLight lights[];
+};
+layout(std430, set = 0, binding = 3) buffer EntityTilesBuffer {
+    uint entityTiles[];
+};
+
+bool lightIntersectsTile(vec3 viewCenter, float radius, uvec2 tile) {
+    float depth = -viewCenter.z;
+    if (depth + radius < frame.cameraPosition.w ||
+        depth - radius > frame.sunDirection.w)
+        return false;
+    float screenW = frame.tileParams.z;
+    float screenH = frame.tileParams.w;
+    float px0 = float(tile.x * 32u);
+    float px1 = min(px0 + 32.0, screenW);
+    float py0 = float(tile.y * 32u);
+    float py1 = min(py0 + 32.0, screenH);
+    float tanHalfY = frame.cullParams.x;
+    float tanHalfX = tanHalfY * frame.cullParams.y;
+    float L = tanHalfX * (px0 / screenW * 2.0 - 1.0);
+    float R = tanHalfX * (px1 / screenW * 2.0 - 1.0);
+    float T = tanHalfY * (1.0 - py0 / screenH * 2.0);
+    float B = tanHalfY * (1.0 - py1 / screenH * 2.0);
+    // 4 planes through the view origin (Lighting.h derivation).
+    if (dot(normalize(vec3(1, 0, L)), viewCenter) < -radius) return false;
+    if (dot(normalize(vec3(-1, 0, -R)), viewCenter) < -radius) return false;
+    if (dot(normalize(vec3(0, 1, B)), viewCenter) < -radius) return false;
+    if (dot(normalize(vec3(0, -1, -T)), viewCenter) < -radius) return false;
+    return true;
+}
+
+void main() {
+    uvec2 tile = gl_WorkGroupID.xy;
+    uint tilesX = uint(frame.tileParams.x);
+    uint tilesY = uint(frame.tileParams.y);
+    if (tile.x >= tilesX || tile.y >= tilesY) return;
+    uint flatTile = tile.y * tilesX + tile.x;
+    uint threadIndex = gl_LocalInvocationIndex; // 0..63
+
+    // Clear this tile's 16 bucket words (8 opaque + 8 transparent).
+    if (threadIndex < 8u) {
+        entityTiles[flatTile * 8u + threadIndex] = 0u;
+        entityTiles[(tilesX * tilesY + flatTile) * 8u + threadIndex] = 0u;
+    }
+    memoryBarrierBuffer();
+    barrier();
+
+    uint lightCount = min(uint(frame.cullParams.z), 256u);
+    for (uint i = threadIndex; i < lightCount; i += 64u) {
+        ShaderLight light = lights[i];
+        vec3 viewCenter =
+            (frame.view * vec4(light.positionRange.xyz, 1.0)).xyz;
+        if (lightIntersectsTile(viewCenter, light.positionRange.w, tile)) {
+            uint bit = 1u << (i % 32u);
+            atomicOr(entityTiles[flatTile * 8u + i / 32u], bit);
+            atomicOr(entityTiles[(tilesX * tilesY + flatTile) * 8u + i / 32u],
+                     bit);
+        }
+    }
+}

@@ -205,15 +205,23 @@ struct TransformComponent {
     }
 };
 
-// Minimal mesh/material model for sort_bits (Wicked: MeshComponent with
-// subsets, MaterialComponent with SHADERTYPE/BLENDMODE enums). Full
-// materials arrive in Phase 4; here they only feed the sort key.
+// Material (Phase 4: a bindless index bundle, Lighting.h ShaderMaterial
+// is the GPU twin). Wicked: MaterialComponent with SHADERTYPE/BLENDMODE
+// enums + texture slots resolved to bindless indices; Sam stores the
+// indices directly (0 = null descriptor for any unset map).
 struct Material {
     uint32_t shaderType = 0;  // 0 = PBR-ish opaque
     uint32_t blendMode = 0;   // 0 = opaque, 1 = alpha blend
     bool doubleSided = false;
     bool alphaTest = false;
     int customShaderID = -1;  // -1 = none
+    float baseColor[4] = {1, 1, 1, 1}; // rgb tint, a = alpha
+    uint32_t albedoIndex = 0;           // bindless index (0 = white dummy)
+    uint32_t emissiveIndex = 0;
+    uint32_t normalIndex = 0;
+    float roughness = 0.6f;
+    float metalness = 0.0f;
+    float emissiveStrength = 0.0f;
 };
 struct MeshSubset {
     uint32_t materialIndex = 0;
@@ -240,8 +248,7 @@ struct ObjectComponent {
     uint8_t userStencilRef = 0;
     bool transparent = false;
     float radius = 0.87f;        // bounding-sphere radius (unit cube diag/2)
-    float color[4] = {1, 1, 1, 1};
-    float textureIndex = 0;      // bindless index (0 = null descriptor)
+    uint32_t materialIndex = 0;  // Phase 4: ShaderMaterial bundle index
     float spinSpeed = 0;
     OcclusionResult occlusion;
 };
@@ -588,11 +595,31 @@ inline QueueFillStats FillRenderQueues(Scene& scene, const Visibility& vis,
 // main.cpp and the CPU checks so the numbers in the lesson are the
 // numbers the checks verify). Mesh 0 = cube (36 indices), mesh 1 =
 // pyramid (18 indices); every 11th object is transparent.
-inline void BuildDemoScene(Scene& scene, float checkerTextureIndex) {
-    scene.materials = {
-        Material{0, 0, false, false, -1}, // 0: opaque
-        Material{0, 1, false, false, -1}, // 1: alpha blend
-    };
+inline void BuildDemoScene(Scene& scene, uint32_t checkerTextureIndex) {
+    // Phase 4 material palette: 8 opaque bundles (alternating checker /
+    // null-descriptor albedo, varied tint + roughness) + 1 transparent.
+    // Objects pick by index, so one instanced batch shades many materials
+    // — the bindless-bundle point. Subsets still reference material 0 for
+    // sort_bits (per-subset materials are Wicked's model; Sam's
+    // per-instance index is the named simplification).
+    scene.materials.clear();
+    for (int i = 0; i < 8; ++i) {
+        Material m;
+        m.baseColor[0] = 0.35f + 0.6f * std::fabs(std::sin(i * 0.91f));
+        m.baseColor[1] = 0.35f + 0.6f * std::fabs(std::sin(i * 1.37f + 1.0f));
+        m.baseColor[2] = 0.35f + 0.6f * std::fabs(std::sin(i * 1.73f + 2.0f));
+        m.baseColor[3] = 1.0f;
+        m.albedoIndex = (i % 2 == 0) ? checkerTextureIndex : 0;
+        m.roughness = 0.25f + 0.09f * i; // 0.25 .. 0.88: spec highlight sweep
+        scene.materials.push_back(m);
+    }
+    Material glass;
+    glass.blendMode = 1;
+    glass.baseColor[0] = 0.55f; glass.baseColor[1] = 0.75f;
+    glass.baseColor[2] = 0.95f; glass.baseColor[3] = 0.45f;
+    glass.albedoIndex = checkerTextureIndex;
+    glass.roughness = 0.15f;
+    scene.materials.push_back(glass); // index 8: transparent
     Mesh cube; cube.name = "cube"; cube.subsets = {{0, 0, 36}};
     Mesh pyramid; pyramid.name = "pyramid"; pyramid.subsets = {{0, 0, 18}};
     scene.meshes = {cube, pyramid};
@@ -619,11 +646,7 @@ inline void BuildDemoScene(Scene& scene, float checkerTextureIndex) {
                 // sort_priority below.
                 o.sort_priority = 1;
             }
-            o.color[0] = 0.35f + 0.6f * std::fabs(std::sin(i * 0.31f));
-            o.color[1] = 0.35f + 0.6f * std::fabs(std::sin(i * 0.53f + 1.0f));
-            o.color[2] = 0.35f + 0.6f * std::fabs(std::sin(i * 0.71f + 2.0f));
-            o.color[3] = o.transparent ? 0.45f : 1.0f;
-            o.textureIndex = (i % 2 == 0) ? checkerTextureIndex : 0.0f;
+            o.materialIndex = o.transparent ? 8u : uint32_t(i % 8);
             o.spinSpeed = 0.3f + 0.02f * (i % 17);
             scene.AddObject(t, o);
         }

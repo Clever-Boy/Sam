@@ -51,6 +51,8 @@ public:
     void DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
                               uint32_t instanceCount, uint32_t firstIndex,
                               uint32_t firstInstance) override;
+    void DispatchTiledLightCulling(CommandList* cmd,
+                                   const FrameBuffers& buffers) override;
     void SubmitCommandLists(const std::vector<CommandList*>& lists) override;
     void EndFrame() override;
     uint64_t FrameCount() const override { return frameCount_; }
@@ -67,6 +69,8 @@ private:
     VkCommandBuffer BeginOneTime();
     void EndOneTime(VkCommandBuffer cmd);
     VkPipeline CompilePipeline(const PipelineStateDesc& desc);
+    void EnsureRenderPass(); // Phase 4: render pass begins at first draw,
+                             // after the light-culling compute dispatch
     void WriteBindlessDescriptor(uint32_t index, VkImageView view);
 
     void* window_ = nullptr;
@@ -92,7 +96,12 @@ private:
 
     VkDescriptorSetLayout setLayout_ = nullptr;
     VkDescriptorPool descriptorPool_ = nullptr;
-    VkDescriptorSet descriptorSet_ = nullptr;
+    // Phase 4: one descriptor set per frame slot — bindings 1-4
+    // (frameParams/lights/materials/entityTiles storage buffers) are
+    // rewritten each frame, so the set must ring with the buffers.
+    VkDescriptorSet descriptorSets_[BUFFERCOUNT] = {};
+    VkPipeline computePipeline_ = nullptr; // lightculling.comp, lazy
+    bool renderPassActive_ = false;
     VkSampler sampler_ = nullptr;
     VkPipelineLayout pipelineLayout_ = nullptr;
 

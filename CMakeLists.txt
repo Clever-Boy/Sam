@@ -77,7 +77,7 @@ else()
         message(FATAL_ERROR "glslangValidator not found — install the Vulkan SDK")
     endif()
     set(SPV_FILES "")
-    foreach(shader cube.vert cube.frag)
+    foreach(shader cube.vert cube.frag lightculling.comp)
         add_custom_command(
             OUTPUT ${SHADER_OUT}/${shader}.spv
             COMMAND ${GLSLANG_VALIDATOR} -V ${CMAKE_SOURCE_DIR}/shaders/${shader}

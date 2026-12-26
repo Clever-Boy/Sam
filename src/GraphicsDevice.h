@@ -277,7 +277,7 @@ private:
 // records its own list; only submit is serialized, in a deterministic
 // order chosen by the caller. The backend records real VkCommandBuffers;
 // this recorded-command mirror is what the CPU checks verify.
-enum class CommandType : uint8_t { BindPipeline, BindVertexBuffer, BindIndexBuffer, BindInstanceBuffer, DrawIndexed, DrawIndexedInstanced };
+enum class CommandType : uint8_t { BindPipeline, BindVertexBuffer, BindIndexBuffer, BindInstanceBuffer, DrawIndexed, DrawIndexedInstanced, DispatchCompute };
 struct RecordedCommand {
     CommandType type;
     uint32_t a = 0, b = 0; // pipeline/buffer id, index count, ...
@@ -306,6 +306,12 @@ struct BufferDesc {
     // Phase 3: host-visible, rewritable every frame (instance buffer
     // ring). Static buffers go through staging to device-local memory.
     bool dynamic = false;
+    // Phase 4: shader storage buffer (lights / materials / entityTiles /
+    // frame params). Dynamic+storage = host-visible ring buffer the
+    // compute kernel and fragment shader read; static+storage = staged
+    // to device-local (materials). Vulkan usage STORAGE_BUFFER; Metal
+    // buffers are storage by nature.
+    bool storage = false;
 };
 struct Vertex { // Phase 1 fixed layout (see PipelineStateDesc note)
     float pos[3];
@@ -317,18 +323,19 @@ struct Vertex { // Phase 1 fixed layout (see PipelineStateDesc note)
 // (locations 4-9). Wicked's ShaderMeshInstance is 256 bytes in a
 // bindless buffer reached via ShaderMeshInstancePointer indirection;
 // Sam gathers these 96-byte records in pointer order instead (named
-// simplification, Scene.h). textureIndex is a bindless index carried
-// per instance — the fragment shader receives it as a varying, so no
-// non-uniform indexing of the bindless array is needed... except the
-// varying differs per instance, which IS non-uniform across the draw.
-// UHD 620-class hardware lacks non-uniform indexing for storage images
-// / uniform buffers, but sampled images support it with
-// shaderSampledImageArrayNonUniformIndexing (Vulkan 1.2 core feature,
-// enabled in VulkanDevice). Metal argument buffers index freely.
+// simplification, Scene.h). Phase 4: materialIndex selects a
+// ShaderMaterial bundle whose albedo/emissive indices sample the
+// bindless array non-uniformly (sampled-image non-uniform indexing is
+// supported on UHD 620-class hardware; storage buffers are fixed
+// bindings, never non-uniformly indexed). Metal argument buffers
+// index freely.
 struct InstanceData {
-    Mat4 mvp;
-    float color[4];      // rgb + alpha (transparent queue)
-    float textureIndex;  // bindless index
+    Mat4 model;               // Phase 4: world matrix (was MVP; the
+                              // camera moved to FrameParams so the
+                              // fragment shader gets world position
+                              // for Forward+ point/spot lighting)
+    float centerRadius[4];    // world center xyz + bounding radius
+    float materialIndex;      // into the ShaderMaterial bundle array
     float pad[3];
 };
 static_assert(sizeof(InstanceData) == 96);
@@ -370,6 +377,21 @@ public:
     virtual void DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
                                       uint32_t instanceCount, uint32_t firstIndex,
                                       uint32_t firstInstance) = 0;
+    // Phase 4 Forward+: storage buffers bound for the frame. The backend
+    // runs the tiled light-culling compute kernel (one 8x8-thread group
+    // per 32x32 tile, Wicked lightCullingCS shape) writing entityTiles,
+    // then binds frameParams/lights/materials/entityTiles for the draws
+    // that follow. Must be called before the first draw of the frame
+    // (compute runs before the render pass / render encoder opens).
+    struct FrameBuffers {
+        BufferHandle frameParams = INVALID_HANDLE;
+        BufferHandle lights = INVALID_HANDLE;
+        BufferHandle materials = INVALID_HANDLE;
+        BufferHandle entityTiles = INVALID_HANDLE;
+        uint32_t tileCountX = 0, tileCountY = 0;
+    };
+    virtual void DispatchTiledLightCulling(CommandList* cmd,
+                                           const FrameBuffers& buffers) = 0;
     virtual void SubmitCommandLists(const std::vector<CommandList*>& lists) = 0;
     virtual void EndFrame() = 0; // submit + present
     virtual uint64_t FrameCount() const = 0; // FRAMECOUNT

@@ -1,15 +1,19 @@
-// Sam — main.cpp: Phase 3 scene (ECS + jobs + culling + render queue).
-// Hundreds of instanced cubes/pyramids through either backend; the
-// scene/renderer code is backend-agnostic, only the device type and
-// clip-space y flip differ per platform.
+// Sam — main.cpp: Phase 4a lighting (Forward+ tiled light culling in
+// GPU compute + materials as bindless index bundles) over the Phase 3
+// scene. Hundreds of instanced cubes/pyramids, 128 point lights binned
+// into 32x32 tiles by a compute kernel, fragment shader iterates only
+// its tile's 8 bucket words. Press T for the tile heatmap debug view
+// (lights per tile) — the visual proof the culling ran.
 //
 // Frame order follows Wicked's: update transforms (job dispatch) ->
 // visibility (parallel frustum cull, stream compaction) -> render
-// queues (64-bit sort keys) -> instanced batches (one
-// DrawIndexedInstanced per batch subset) -> present. Stats print once
-// per second so the draw-call reduction is visible in the console.
+// queues (64-bit sort keys) -> instanced batches -> tiled light
+// culling compute -> draws -> present. Stats print once per second,
+// including CPU-mirror tile stats (Lighting.h CullLightsCPU) so the
+// numbers can be checked against the heatmap.
 #include <GLFW/glfw3.h>
 #include "Cube.h"
+#include "Lighting.h"
 #include "Scene.h"
 #if defined(__APPLE__)
 #include "MetalDevice.h"
@@ -24,7 +28,7 @@
 int main() {
     if (!glfwInit()) { std::fprintf(stderr, "GLFW init failed\n"); return 1; }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow* window = glfwCreateWindow(1280, 720, "Sam — scene (Phase 3)",
+    GLFWwindow* window = glfwCreateWindow(1280, 720, "Sam — Forward+ lighting (Phase 4a)",
                                           nullptr, nullptr);
     if (!window) { std::fprintf(stderr, "window creation failed\n"); return 1; }
 
@@ -89,7 +93,7 @@ int main() {
     sam::PipelineHandle transparentPipeline = device->CreatePipeline(transparentDesc);
 
     sam::Scene scene;
-    sam::BuildDemoScene(scene, (float)checkerTex);
+    sam::BuildDemoScene(scene, checkerTex);
     std::printf("[Sam] scene: %zu objects (ECS transforms + objects, "
                 "aabb_objects stream)\n", scene.objects.GetCount());
 
@@ -101,6 +105,35 @@ int main() {
     for (uint32_t i = 0; i < sam::BUFFERCOUNT; ++i)
         instanceBuffers[i] = device->CreateBuffer(
             {sizeof(sam::InstanceData) * maxInstances, false, true}, nullptr);
+
+    // Phase 4 Forward+ buffers. Materials are static storage (index
+    // bundles); frame params / lights / entityTiles ring BUFFERCOUNT
+    // copies like the instance buffer. entityTiles is sized for up to
+    // 3840x2160 (120x68 tiles x 8 buckets x 2 blocks x 4 B = 522 KB).
+    auto shaderMaterials = sam::BuildShaderMaterials(scene);
+    sam::BufferHandle materialsBuffer = device->CreateBuffer(
+        {sizeof(sam::ShaderMaterial) * shaderMaterials.size(), false, false, true},
+        shaderMaterials.data());
+    std::vector<sam::ShaderLight> lights = sam::BuildDemoLights();
+    const uint32_t maxTilesX = sam::TileCount(3840), maxTilesY = sam::TileCount(2160);
+    sam::BufferHandle frameParamsBuffers[sam::BUFFERCOUNT];
+    sam::BufferHandle lightsBuffers[sam::BUFFERCOUNT];
+    sam::BufferHandle entityTilesBuffers[sam::BUFFERCOUNT];
+    for (uint32_t i = 0; i < sam::BUFFERCOUNT; ++i) {
+        frameParamsBuffers[i] = device->CreateBuffer(
+            {sizeof(sam::FrameParams), false, true, true}, nullptr);
+        lightsBuffers[i] = device->CreateBuffer(
+            {sizeof(sam::ShaderLight) * sam::SHADER_ENTITY_COUNT, false, true, true},
+            nullptr);
+        entityTilesBuffers[i] = device->CreateBuffer(
+            {sizeof(uint32_t) * sam::EntityTilesSize(maxTilesX, maxTilesY),
+             false, true, true},
+            nullptr);
+    }
+    std::printf("[Sam] %zu point lights + sun, %zu materials (bindless bundles); "
+                "press T for tile heatmap\n",
+                lights.size(), shaderMaterials.size());
+    bool tileDebug = false, tWasDown = false;
 
     sam::Visibility visibility;
     sam::RenderQueue opaqueQueue, transparentQueue;
@@ -160,12 +193,15 @@ int main() {
                 const sam::TransformComponent* tr =
                     scene.transforms.GetComponent(obj.transformEntity);
                 sam::InstanceData inst{};
-                inst.mvp = viewProj * (tr ? tr->matrix : sam::Mat4::Identity());
-                inst.color[0] = obj.color[0];
-                inst.color[1] = obj.color[1];
-                inst.color[2] = obj.color[2];
-                inst.color[3] = obj.color[3];
-                inst.textureIndex = obj.textureIndex;
+                inst.model = tr ? tr->matrix : sam::Mat4::Identity();
+                sam::Vec3 center = tr ? tr->translation : sam::Vec3{};
+                float scale = tr ? std::max({tr->scale.x, tr->scale.y, tr->scale.z})
+                                 : 1.0f;
+                inst.centerRadius[0] = center.x;
+                inst.centerRadius[1] = center.y;
+                inst.centerRadius[2] = center.z;
+                inst.centerRadius[3] = obj.radius * scale;
+                inst.materialIndex = (float)obj.materialIndex;
                 instanceData.push_back(inst);
             }
         };
@@ -177,8 +213,60 @@ int main() {
             device->UpdateBuffer(instanceBuffers[slot], instanceData.data(),
                                  sizeof(sam::InstanceData) * instanceData.size());
 
-        // 5. Draw: one DrawIndexedInstanced per batch subset.
+        // 5. Forward+ setup: animate lights (gentle bob), fill
+        // FrameParams, upload, dispatch the tiled-culling compute
+        // kernel. Tile space is framebuffer pixels, origin top-left,
+        // on both backends (gl_FragCoord / Metal position.xy).
+        bool tDown = glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS;
+        if (tDown && !tWasDown) {
+            tileDebug = !tileDebug;
+            std::printf("[Sam] tile heatmap %s\n", tileDebug ? "ON" : "OFF");
+        }
+        tWasDown = tDown;
+        for (size_t i = 0; i < lights.size(); ++i)
+            lights[i].positionRange[1] =
+                2.5f + float((i / 8) % 4) * 2.0f +
+                0.6f * std::sin(t * 1.3f + float(i) * 0.7f);
+        const float fovY = 1.0472f, zNear = 0.1f, zFar = 200.0f;
+        sam::FrameParams params{};
+        params.viewProjection = viewProj;
+        params.view = view;
+        params.cameraPosition[0] = eye.x;
+        params.cameraPosition[1] = eye.y;
+        params.cameraPosition[2] = eye.z;
+        params.cameraPosition[3] = zNear;
+        sam::Vec3 sunDir = sam::Normalize({0.5f, 0.8f, 0.6f});
+        params.sunDirection[0] = sunDir.x;
+        params.sunDirection[1] = sunDir.y;
+        params.sunDirection[2] = sunDir.z;
+        params.sunDirection[3] = zFar;
+        params.sunColor[0] = 0.55f; params.sunColor[1] = 0.52f;
+        params.sunColor[2] = 0.45f;
+        uint32_t tilesX = sam::TileCount((uint32_t)std::max(w, 1));
+        uint32_t tilesY = sam::TileCount((uint32_t)std::max(h, 1));
+        params.tileParams[0] = (float)tilesX;
+        params.tileParams[1] = (float)tilesY;
+        params.tileParams[2] = (float)std::max(w, 1);
+        params.tileParams[3] = (float)std::max(h, 1);
+        params.cullParams[0] = std::tan(fovY * 0.5f);
+        params.cullParams[1] = aspect;
+        params.cullParams[2] = (float)lights.size();
+        params.cullParams[3] = tileDebug ? 1.0f : 0.0f;
+        device->UpdateBuffer(frameParamsBuffers[slot], &params, sizeof(params));
+        device->UpdateBuffer(lightsBuffers[slot], lights.data(),
+                             sizeof(sam::ShaderLight) * lights.size());
+
         sam::CommandList* cmd = device->BeginCommandList();
+        sam::GraphicsDevice::FrameBuffers frameBuffers;
+        frameBuffers.frameParams = frameParamsBuffers[slot];
+        frameBuffers.lights = lightsBuffers[slot];
+        frameBuffers.materials = materialsBuffer;
+        frameBuffers.entityTiles = entityTilesBuffers[slot];
+        frameBuffers.tileCountX = tilesX;
+        frameBuffers.tileCountY = tilesY;
+        device->DispatchTiledLightCulling(cmd, frameBuffers);
+
+        // 6. Draw: one DrawIndexedInstanced per batch subset.
         device->BindInstanceBuffer(cmd, instanceBuffers[slot]);
         uint32_t drawCalls = 0;
         auto drawBatches = [&](const sam::BatchResult& result,
@@ -205,13 +293,21 @@ int main() {
 
         if (now - lastStats >= 1.0) {
             lastStats = now;
+            // CPU mirror of the compute kernel, once a second: the
+            // tile numbers the GPU buckets should reproduce (heatmap).
+            auto cpuTiles = sam::CullLightsCPU(params, lights);
+            sam::TileStats tileStats =
+                sam::ComputeTileStats(cpuTiles, tilesX, tilesY);
             std::printf("[Sam] objects %zu, visible %zu, occluded-skipped %u, "
                         "opaque %zu -> %zu batches, transparent %zu -> %zu "
-                        "batches, draw calls %u\n",
+                        "batches, draw calls %u | lights %zu, tiles %ux%u, "
+                        "avg %.1f lights/tile, max %u (CPU mirror)\n",
                         scene.objects.GetCount(), visibility.visibleObjects.size(),
                         fill.occludedSkipped, opaqueQueue.size(),
                         opaqueBatches.batches.size(), transparentQueue.size(),
-                        transparentBatches.batches.size(), drawCalls);
+                        transparentBatches.batches.size(), drawCalls,
+                        lights.size(), tilesX, tilesY, tileStats.avgPerTile,
+                        tileStats.maxPerTile);
         }
     }
     sam::jobsystem::ShutDown();

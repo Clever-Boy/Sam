@@ -26,8 +26,8 @@ Built in seven phases, each verified with numeric checks before it lands:
    both backends together
 3. **Scene** — ECS + job system, frustum/occlusion culling, render-queue
    sorting with 64-bit keys, instanced draws
-4. **Lighting** — Forward+ tiled light culling, visibility-buffer path,
-   materials as bindless index bundles
+4. **Lighting** — Forward+ tiled light culling in compute (4a, done),
+   visibility-buffer path (4b), materials as bindless index bundles
 5. **Shadows + probes** — shadow atlas (cascades, spot, point faces),
    capsule and transparent shadows, environment probes
 6. **Terrain + ocean** — virtual-texture paging, FFT ocean on a
@@ -79,9 +79,33 @@ double-buffered dynamic instance buffer on both backends — Wicked
 indirects through `ShaderMeshInstancePointer` into a 256-byte
 `ShaderMeshInstance` array instead; Sam builds the same pointer array
 on the CPU and gathers in pointer order (named simplification).
-CPU-side checks: 37 pass. Next: Phase 4, lighting (Forward+ tiled
-light culling, visibility-buffer toggle, materials as bindless index
-bundles).
+CPU-side checks: 37 pass.
+
+Phase 4a (lighting, part 1) built Dec 25, 2026: Forward+ tiled light
+culling in GPU compute on both backends (`lightculling.comp` /
+MSL `lightCulling` — one 8x8-thread group per 32x32 tile, up to 256
+lights into 8 uint32 buckets per tile, opaque + transparent blocks in
+one `entityTiles` buffer, Wicked's `lightCullingCS` shape and
+constants) over the Phase 3 scene: 128 animated point lights + a
+never-culled directional sun, fragment shader iterates only its own
+tile's buckets (`findLSB`/`ctz` firstbitlow loop), Wicked's
+`attenuation_pointlight` window/d^2 falloff, spot-cone support in the
+light record. Materials are bindless index bundles (`ShaderMaterial`:
+baseColor + albedo/emissive/normal bindless indices + roughness);
+per-instance data now carries model matrix + material index, camera
+moved to a `FrameParams` storage buffer. Press T for the tile-heatmap
+debug view (lights binned per tile). At the checked pose the CPU
+mirror of the kernel (`Lighting.h CullLightsCPU`, also printed once a
+second at runtime) bins an average of 28.3 of 128 lights per tile
+(max 64) — 26,078 tile-light entries vs 117,760 naive. Named
+simplifications vs Wicked: lights only in the buckets (no
+probes/decals/forces yet), no 2.5D depth mask (no depth prepass yet),
+opaque/transparent blocks identical, per-instance material index
+(Wicked: per-subset). The visibility-buffer GPU path is Phase 4b —
+its CPU reference core (PrimitiveID pack, 8x8 analyze) is integrated
+and checked now rather than faked as a debug toggle. CPU-side checks:
+49 pass. Next: Phase 4b, visibility buffer (ID prepass + analyze /
+resolve / shade compute, toggleable against Forward+).
 
 ## Platforms
 

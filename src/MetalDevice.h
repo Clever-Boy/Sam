@@ -39,6 +39,8 @@ public:
     void DrawIndexedInstanced(CommandList* cmd, uint32_t indexCount,
                               uint32_t instanceCount, uint32_t firstIndex,
                               uint32_t firstInstance) override;
+    void DispatchTiledLightCulling(CommandList* cmd,
+                                   const FrameBuffers& buffers) override;
     void SubmitCommandLists(const std::vector<CommandList*>& lists) override;
     void EndFrame() override;
     uint64_t FrameCount() const override { return frameCount_; }
